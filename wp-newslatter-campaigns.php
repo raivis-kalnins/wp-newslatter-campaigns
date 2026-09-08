@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Newsletter Campaigns
  * Description: WordPress newsletter campaign system with subscribers, lists, email builder, campaign uploads, delivery logs, and optional SMTP transport.
- * Version: 2.1.3
+ * Version: 2.1.4
  * Author: WP Workspace
  * Text Domain: wp-newslatter-campaigns
  * License: GPL-2.0-or-later
@@ -11,7 +11,7 @@
 defined('ABSPATH') || exit;
 
 final class WP_Newslatter_Campaigns_Plugin {
-    const VERSION = '2.1.3';
+    const VERSION = '2.1.4';
     const OPTION = 'wp_newslatter_campaigns_settings';
     const MIGRATION_OPTION = 'wp_newslatter_campaigns_migration_state';
     const UPLOAD_LAST_OPTION = 'wp_newslatter_campaigns_last_upload';
@@ -1176,7 +1176,7 @@ final class WP_Newslatter_Campaigns_Plugin {
 
     private function subscriber_delete_modal() {
         if (!$this->current_user_can_remove_subscribers()) return;
-        echo '<div id="wpnc-subscriber-delete-modal" class="wpnc-confirm-modal" hidden aria-hidden="true"><div class="wpnc-confirm-modal__backdrop" data-wpnc-modal-cancel></div><div class="wpnc-confirm-modal__dialog" role="dialog" aria-modal="true" aria-labelledby="wpnc-subscriber-confirm-title" aria-describedby="wpnc-subscriber-confirm-description"><h2 id="wpnc-subscriber-confirm-title">Really delete this subscriber?</h2><p id="wpnc-subscriber-confirm-description">This permanently removes <strong data-wpnc-subscriber-email></strong>. Use Disable instead when the record should be retained without receiving emails.</p><div class="wpnc-confirm-modal__actions"><button type="button" class="button" data-wpnc-modal-cancel>Cancel</button><a class="button button-link-delete wpnc-confirm-delete" href="#">Delete</a></div></div></div>';
+        echo '<div id="wpnc-subscriber-delete-modal" class="wpnc-confirm-modal" hidden aria-hidden="true"><div class="wpnc-confirm-modal__backdrop" data-wpnc-modal-cancel></div><div class="wpnc-confirm-modal__dialog" role="dialog" aria-modal="true" aria-labelledby="wpnc-subscriber-confirm-title" aria-describedby="wpnc-subscriber-confirm-description"><h2 id="wpnc-subscriber-confirm-title">Really delete this subscriber?</h2><p id="wpnc-subscriber-confirm-description">Are you sure you want to permanently delete <strong data-wpnc-subscriber-email></strong>? This action cannot be undone.</p><div class="wpnc-confirm-modal__actions"><button type="button" class="button" data-wpnc-modal-cancel>Cancel</button><a class="button button-link-delete wpnc-confirm-delete" href="#">Yes, delete subscriber</a></div></div></div>';
     }
 
     public function page_campaigns() {
@@ -3993,11 +3993,7 @@ final class WP_Newslatter_Campaigns_Plugin {
     }
 
     private function current_user_can_remove_subscribers() {
-        if (!is_user_logged_in() || !current_user_can('manage_options')) return false;
-        $user = wp_get_current_user();
-        if (!$user || empty($user->user_login)) return false;
-        $roles = is_array($user->roles) ? $user->roles : array();
-        return in_array('administrator', $roles, true) && strpos((string)$user->user_login, 'wp_') === 0;
+        return is_user_logged_in() && current_user_can('manage_options');
     }
 
     public function delete_subscriber_admin() {
