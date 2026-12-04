@@ -4,6 +4,18 @@ Native WordPress newsletter system, packaged as a single plugin to replace the c
 
 ## Version
 
+### 2.2.0 — DigitalPulse regional campaigns
+
+- Seeds four private, non-enforced regional groups in free list slots; preserves existing lists and membership.
+- Supports named CSV groups, optional import-group override, inactive-by-default new imports and status/token-preserving duplicate merges.
+- Multi-group audience selection with deduplicated recipient snapshots; new uploaded drafts require an explicit audience.
+- Adds subscriber group filtering and preserves suppressed statuses during list confirmation/unconfirmation.
+- Custom SMTP sends through a separate WordPress-bundled PHPMailer instance; disabled mode still uses wp_mail. Requires encrypted authentication, converts supported base64 inline images to MIME CID images and includes a text alternative.
+- Adds on-demand SPF/DMARC/DKIM DNS presence checks, proof-email workflow, and distinguishes acceptance from inbox placement.
+- Unsubscribe URL is untracked; GET requires confirmation, POST supports one-click unsubscribe and invalid tokens fail. Missing legacy tokens are repaired. Engagement tracking is opt-in.
+- PHP syntax and local mocked group/token/text tests passed. Production database upgrade and live SMTP verification remain necessary.
+
+
 ### 2.1.2
 
 - Detects `localhost`, `*.localhost`, `127.x.x.x`, and `::1` WordPress URLs and uses hCaptcha's official integration-test sitekey/secret only on those local URLs; saved production credentials remain untouched and are used everywhere else.

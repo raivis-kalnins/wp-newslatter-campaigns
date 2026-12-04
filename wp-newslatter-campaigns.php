@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Newsletter Campaigns
  * Description: WordPress newsletter campaign system with subscribers, lists, email builder, campaign uploads, delivery logs, and optional SMTP transport.
- * Version: 2.1.4
+ * Version: 2.2.0
  * Author: WP Workspace
  * Text Domain: wp-newslatter-campaigns
  * License: GPL-2.0-or-later
@@ -11,7 +11,7 @@
 defined('ABSPATH') || exit;
 
 final class WP_Newslatter_Campaigns_Plugin {
-    const VERSION = '2.1.4';
+    const VERSION = '2.2.0';
     const OPTION = 'wp_newslatter_campaigns_settings';
     const MIGRATION_OPTION = 'wp_newslatter_campaigns_migration_state';
     const UPLOAD_LAST_OPTION = 'wp_newslatter_campaigns_last_upload';
@@ -89,6 +89,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         add_action('admin_post_wp_newslatter_campaigns_process_bounces', array($this, 'process_bounces'));
         add_action('admin_post_wp_newslatter_campaigns_clear_delivery_logs', array($this, 'clear_delivery_logs'));
         add_action('admin_post_wp_newslatter_campaigns_test_smtp', array($this, 'test_custom_smtp'));
+        add_action('admin_post_wp_newslatter_campaigns_check_dns', array($this, 'check_sender_dns'));
         add_action('admin_post_wp_newslatter_campaigns_save_lists', array($this, 'save_lists'));
 
         add_action('admin_post_nopriv_wp_newslatter_campaigns_subscribe', array($this, 'handle_subscribe'));
@@ -108,7 +109,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         add_action('wp_newslatter_campaigns_send_live_recipient', array($this, 'process_live_recipient'), 10, 3);
         add_action('wp_newslatter_campaigns_process_live_burst', array($this, 'process_live_burst'), 10, 2);
         add_action('wp_newslatter_campaigns_send_demo_recipient', array($this, 'process_demo_recipient'), 10, 3);
-        add_action('phpmailer_init', array($this, 'configure_phpmailer'), PHP_INT_MAX);
+        // Custom SMTP uses an isolated PHPMailer instance; never mutate site-wide mail transport.
         add_action('wp_mail_failed', array($this, 'capture_wp_mail_failure'));
     }
 
@@ -121,6 +122,8 @@ final class WP_Newslatter_Campaigns_Plugin {
         $this->create_tables();
         $this->migrate_previous_plugin_data();
         $this->backfill_subscriber_lists();
+        $this->ensure_regional_groups();
+        $this->repair_empty_subscriber_tokens();
         update_option(self::DB_VERSION_OPTION, self::VERSION, false);
         if (!wp_next_scheduled('wp_newslatter_campaigns_cron_send')) {
             wp_schedule_event(time() + 60, 'wp_newslatter_campaigns_one_minute', 'wp_newslatter_campaigns_cron_send');
@@ -146,12 +149,11 @@ final class WP_Newslatter_Campaigns_Plugin {
             $this->create_tables();
             $this->migrate_previous_plugin_data();
             $this->backfill_subscriber_lists();
+            $this->ensure_regional_groups();
+            $this->repair_empty_subscriber_tokens();
             $saved = get_option(self::OPTION, array());
             if (is_array($saved)) {
-                if (!isset($saved['send_batch_size']) || (int)$saved['send_batch_size'] === 10) $saved['send_batch_size'] = 20;
-                if (!isset($saved['send_batch_interval']) || (int)$saved['send_batch_interval'] === 60) $saved['send_batch_interval'] = 5;
-                if (!isset($saved['send_hourly_limit']) || (int)$saved['send_hourly_limit'] === 300) $saved['send_hourly_limit'] = 600;
-                if (!isset($saved['send_batch_pause_ms']) || (int)$saved['send_batch_pause_ms'] === 0) $saved['send_batch_pause_ms'] = 100;
+                // Preserve existing administrator pacing settings.
                 // Custom SMTP is opt-in. Preserve an explicit administrator choice,
                 // otherwise keep the transport disabled by default.
                 if (!isset($saved['smtp_enabled'])) $saved['smtp_enabled'] = 0;
@@ -216,7 +218,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             text LONGTEXT NULL,
             status VARCHAR(30) NOT NULL DEFAULT 'draft',
             type VARCHAR(60) NOT NULL DEFAULT '',
-            list_id VARCHAR(60) NOT NULL DEFAULT '',
+            list_id VARCHAR(120) NOT NULL DEFAULT '',
             total INT NOT NULL DEFAULT 0,
             sent INT NOT NULL DEFAULT 0,
             open_count INT NOT NULL DEFAULT 0,
@@ -380,6 +382,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             'capture_api_url' => '',
             'capture_api_username' => '',
             'capture_api_password' => '',
+            'track_engagement' => 0,
             'ga_utm_source' => 'newsletter',
             'ga_utm_medium' => 'email',
             'ga_utm_campaign' => 'wp-newslatter-campaigns',
@@ -533,6 +536,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $s = $this->settings();
         if (!empty($s['smtp_enabled'])) {
             if (trim((string)$s['smtp_host']) === '') return new WP_Error('wpnc_smtp_host', 'Custom SMTP is enabled but the SMTP host is empty.');
+            if (!empty($s['smtp_username']) && $s['smtp_secure'] === 'none') return new WP_Error('wpnc_smtp_tls','Authenticated custom SMTP requires TLS or SSL.');
             $port = absint($s['smtp_port']);
             if ($port < 1 || $port > 65535) return new WP_Error('wpnc_smtp_port', 'Custom SMTP is enabled but the SMTP port is invalid.');
         }
@@ -701,7 +705,7 @@ final class WP_Newslatter_Campaigns_Plugin {
     }
 
     private function migrate_previous_plugin_data() {
-        if (get_option(self::LEGACY_IMPORT_OPTION) === self::VERSION) return;
+        if (get_option(self::LEGACY_IMPORT_OPTION)) return;
         global $wpdb;
         $namespace = $this->previous_plugin_namespace();
         $found = false;
@@ -787,6 +791,69 @@ final class WP_Newslatter_Campaigns_Plugin {
         return $out;
     }
 
+    private function repair_empty_subscriber_tokens() {
+        global $wpdb;
+        $table = $this->table('subscribers');
+        foreach ((array)$wpdb->get_col("SELECT id FROM {$table} WHERE token='' OR token IS NULL") as $id) {
+            $wpdb->update($table,array('token'=>wp_generate_password(40,false,false)),array('id'=>$id,'token'=>''));
+        }
+    }
+
+    private function ensure_regional_groups() {
+        global $wpdb;
+        $lists = $this->lists_settings();
+        $occupied = array_map('intval', (array)$wpdb->get_col("SELECT DISTINCT list_id FROM {$this->table('subscriber_lists')}"));
+        foreach (array('Latvian','Northamptonshire','Leicestershire','Warwickshire') as $name) {
+            $found = false;
+            foreach ($lists as $row) if (strcasecmp($row['name'], $name) === 0) $found = true;
+            if ($found) continue;
+            foreach ($lists as $id => $row) {
+                if ($row['name'] !== '' || in_array($id, $occupied, true)) continue;
+                $lists[$id] = array('name'=>$name,'public'=>0,'forced'=>0);
+                break;
+            }
+        }
+        update_option(self::LISTS_OPTION, $lists, false);
+    }
+
+    private function group_id_by_name($name) {
+        foreach ($this->configured_lists(false) as $id => $list) {
+            if (strcasecmp(trim($name), $list['name']) === 0) return $id;
+        }
+        return 0;
+    }
+
+    private function audience_label($value) {
+        $ids = $this->normalize_list_ids((string)$value);
+        return $ids ? implode(', ', array_map(array($this,'list_label'), $ids)) : ($value === '' || (string)$value === '0' ? 'All active subscribers' : 'Invalid audience');
+    }
+
+    private function audience_filter($value) {
+        $ids = $this->normalize_list_ids((string)$value);
+        if ((string)$value === '' || (string)$value === '0') return '';
+        if (!preg_match('/^[1-9]\d*(?:,[1-9]\d*)*$/',(string)$value) || !$ids || count(explode(',',(string)$value)) !== count($ids) || array_diff($ids, array_keys($this->configured_lists(false)))) return ' AND 1=0';
+        return " AND EXISTS (SELECT 1 FROM {$this->table('subscriber_lists')} sl WHERE sl.subscriber_id=s.id AND sl.list_id IN (" . implode(',', $ids) . '))';
+    }
+
+    private function requested_audience() {
+        $raw = wp_unslash($_POST['list_ids'] ?? array());
+        if (!is_array($raw) || !$raw) return new WP_Error('audience_missing','Select one or more groups, or explicitly select All active subscribers.');
+        if (in_array('0', array_map('strval', $raw), true)) {
+            if (count($raw) !== 1) return new WP_Error('audience_mixed','Select either All active subscribers or specific groups, not both.');
+            return '';
+        }
+        $ids = $this->normalize_list_ids($raw);
+        if (!$ids || count($ids) !== count($raw) || array_diff($ids, array_keys($this->configured_lists(false)))) return new WP_Error('audience_invalid','One or more selected groups are invalid.');
+        return implode(',', $ids);
+    }
+
+    private function render_audience_groups($value = null) {
+        $ids = $this->normalize_list_ids((string)$value);
+        echo '<fieldset class="wpnc-group-picker"><legend><strong>Audience groups</strong></legend><label style="display:block"><input type="checkbox" name="list_ids[]" value="0" ' . checked($value !== null && ((string)$value === '' || (string)$value === '0'), true, false) . '> All active subscribers</label>';
+        foreach ($this->configured_lists(false) as $id=>$list) echo '<label style="display:block"><input type="checkbox" name="list_ids[]" value="' . absint($id) . '" ' . checked(in_array($id,$ids,true),true,false) . '> ' . esc_html($list['name']) . '</label>';
+        echo '<p class="description">Select one or more groups. Recipients in multiple selected groups receive only one copy. Do not combine groups with All active subscribers.</p></fieldset>';
+    }
+
     private function configured_lists($public_only = false) {
         $out = array();
         foreach ($this->lists_settings() as $id => $row) {
@@ -841,7 +908,7 @@ final class WP_Newslatter_Campaigns_Plugin {
     }
 
     private function backfill_subscriber_lists() {
-        if (get_option(self::LISTS_SYNC_OPTION) === self::VERSION) return;
+        if (get_option(self::LISTS_SYNC_OPTION)) return;
         global $wpdb;
         $rows = $wpdb->get_results("SELECT id,lists FROM {$this->table('subscribers')} ORDER BY id ASC");
         foreach ((array)$rows as $row) {
@@ -873,9 +940,8 @@ final class WP_Newslatter_Campaigns_Plugin {
     private function campaign_recipient_count($campaign) {
         global $wpdb;
         if (!is_object($campaign)) return 0;
-        $list_id = absint($campaign->list_id ?? 0);
-        $join = $list_id ? " INNER JOIN {$this->table('subscriber_lists')} sl ON sl.subscriber_id=s.id AND sl.list_id=" . $list_id : '';
-        return (int)$wpdb->get_var("SELECT COUNT(DISTINCT s.id) FROM {$this->table('subscribers')} s{$join} WHERE s.status='subscribed' AND s.enabled=1 AND s.is_demo=0");
+        $filter = $this->audience_filter($campaign->list_id ?? '');
+        return (int)$wpdb->get_var("SELECT COUNT(*) FROM {$this->table('subscribers')} s WHERE s.status='subscribed' AND s.enabled=1 AND s.is_demo=0{$filter}");
     }
 
     public function save_lists() {
@@ -919,18 +985,18 @@ final class WP_Newslatter_Campaigns_Plugin {
                     $message = sprintf(__('Removed all regular subscribers from List %d.', 'wp-newslatter-campaigns'), $list_id);
                 } elseif ($operation === 'confirm') {
                     $wpdb->query($wpdb->prepare(
-                        "UPDATE {$subscribers} s INNER JOIN {$members} sl ON sl.subscriber_id=s.id SET s.status='subscribed',s.updated=%s WHERE sl.list_id=%d AND s.is_demo=0",
+                        "UPDATE {$subscribers} s INNER JOIN {$members} sl ON sl.subscriber_id=s.id SET s.status='subscribed',s.enabled=1,s.updated=%s WHERE sl.list_id=%d AND s.is_demo=0 AND s.status='unconfirmed'",
                         $now,
                         $list_id
                     ));
-                    $message = sprintf(__('Confirmed all subscribers in List %d.', 'wp-newslatter-campaigns'), $list_id);
+                    $message = sprintf(__('Confirmed unconfirmed subscribers in List %d; suppressed contacts unchanged.', 'wp-newslatter-campaigns'), $list_id);
                 } elseif ($operation === 'unconfirm') {
                     $wpdb->query($wpdb->prepare(
-                        "UPDATE {$subscribers} s INNER JOIN {$members} sl ON sl.subscriber_id=s.id SET s.status='unconfirmed',s.updated=%s WHERE sl.list_id=%d AND s.is_demo=0",
+                        "UPDATE {$subscribers} s INNER JOIN {$members} sl ON sl.subscriber_id=s.id SET s.status='unconfirmed',s.enabled=0,s.updated=%s WHERE sl.list_id=%d AND s.is_demo=0 AND s.status='subscribed'",
                         $now,
                         $list_id
                     ));
-                    $message = sprintf(__('Unconfirmed all subscribers in List %d.', 'wp-newslatter-campaigns'), $list_id);
+                    $message = sprintf(__('Unconfirmed subscribed members in List %d; suppressed contacts unchanged.', 'wp-newslatter-campaigns'), $list_id);
                 }
             }
         }
@@ -941,7 +1007,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $lists = $this->lists_settings();
         $counts = $this->list_member_counts();
         $this->admin_wrap_start(__('Lists', 'wp-newslatter-campaigns'));
-        echo '<div class="wpnc-card"><h2>Newsletter lists</h2><p>Configure up to ' . absint(self::LIST_MAX) . ' audience lists. Public lists can appear on the subscription form, and enforced lists are automatically assigned to new regular subscribers.</p><p><strong>Campaign targeting:</strong> choose one of these lists when editing a campaign, or leave the audience as all active subscribers.</p></div>';
+        echo '<div class="wpnc-card"><h2>Newsletter lists</h2><p>Configure up to ' . absint(self::LIST_MAX) . ' audience lists. Public lists can appear on the subscription form, and enforced lists are automatically assigned to new regular subscribers.</p><p><strong>Campaign targeting:</strong> choose one or more groups when editing a campaign, or explicitly choose all active subscribers.</p></div>';
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
         wp_nonce_field('wp_newslatter_campaigns_save_lists');
         echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_save_lists">';
@@ -951,7 +1017,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             echo '<div class="wpnc-card"><h2>Lists ' . absint($start) . '&ndash;' . absint($end) . '</h2><div class="wpnc-subscriber-table-wrap"><table class="widefat striped"><thead><tr><th>#</th><th>Name</th><th>Type</th><th>Enforced</th><th>Subscribers</th><th>Actions</th></tr></thead><tbody>';
             for ($i = $start; $i <= $end; $i++) {
                 $row = $lists[$i];
-                echo '<tr><td>' . absint($i) . '</td><td><input type="text" class="regular-text" name="list_' . absint($i) . '" value="' . esc_attr($row['name']) . '" placeholder="List ' . absint($i) . '"></td><td><select name="list_' . absint($i) . '_status"><option value="0" ' . selected($row['public'], 0, false) . '>Private</option><option value="1" ' . selected($row['public'], 1, false) . '>Public</option></select></td><td><label><input type="checkbox" name="list_' . absint($i) . '_forced" value="1" ' . checked($row['forced'], 1, false) . '> Add new subscribers</label></td><td><strong>' . absint($counts[$i] ?? 0) . '</strong></td><td class="wpnc-table-actions"><button class="button" name="list_bulk_action" value="unlink:' . absint($i) . '" onclick="return confirm(\'Remove every regular subscriber from this list?\')">Unlink everyone</button><button class="button" name="list_bulk_action" value="add:' . absint($i) . '" onclick="return confirm(\'Add every regular subscriber to this list?\')">Add everyone</button><button class="button" name="list_bulk_action" value="unconfirm:' . absint($i) . '" onclick="return confirm(\'Mark every subscriber in this list as unconfirmed?\')">Unconfirm all</button><button class="button" name="list_bulk_action" value="confirm:' . absint($i) . '" onclick="return confirm(\'Mark every subscriber in this list as subscribed?\')">Confirm all</button></td></tr>';
+                echo '<tr><td>' . absint($i) . '</td><td><input type="text" class="regular-text" name="list_' . absint($i) . '" value="' . esc_attr($row['name']) . '" placeholder="List ' . absint($i) . '"></td><td><select name="list_' . absint($i) . '_status"><option value="0" ' . selected($row['public'], 0, false) . '>Private</option><option value="1" ' . selected($row['public'], 1, false) . '>Public</option></select></td><td><label><input type="checkbox" name="list_' . absint($i) . '_forced" value="1" ' . checked($row['forced'], 1, false) . '> Add new subscribers</label></td><td><strong>' . absint($counts[$i] ?? 0) . '</strong></td><td class="wpnc-table-actions"><button class="button" name="list_bulk_action" value="unlink:' . absint($i) . '" onclick="return confirm(\'Remove every regular subscriber from this list?\')">Unlink everyone</button><button class="button" name="list_bulk_action" value="add:' . absint($i) . '" onclick="return confirm(\'Add every regular subscriber to this list?\')">Add everyone</button><button class="button" name="list_bulk_action" value="unconfirm:' . absint($i) . '" onclick="return confirm(\'Mark every subscriber in this list as unconfirmed?\')">Unconfirm all</button><button class="button" name="list_bulk_action" value="confirm:' . absint($i) . '" onclick="return confirm(\'Confirm only reviewed unconfirmed members? Proceed only if every affected member has a valid legal basis. Unsubscribed and bounced members will stay suppressed.\')">Confirm all</button></td></tr>';
             }
             echo '</tbody></table></div></div>';
         }
@@ -976,6 +1042,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         if (!in_array($state['filter'], array('all','active','disabled','subscribed','unconfirmed','unsubscribed','bounced'), true)) {
             $state['filter'] = 'all';
         }
+        $state['group'] = absint($_GET['subscriber_group'] ?? 0);
         $state['per_page'] = absint($_GET['subscriber_per_page'] ?? 70);
         if ($state['per_page'] < 1) $state['per_page'] = 70;
         $state['per_page'] = min(500, $state['per_page']);
@@ -999,6 +1066,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             'subscriber_per_page' => max(1, absint($state['per_page'] ?? 70)),
             'subscriber_paged' => max(1, absint($state['paged'] ?? 1)),
         );
+        if (!empty($state['group'])) $args['subscriber_group'] = $state['group'];
         if (!empty($state['search'])) $args['subscriber_search'] = $state['search'];
         if (!empty($state['filter']) && $state['filter'] !== 'all') $args['subscriber_filter'] = $state['filter'];
         return array_merge($args, $overrides);
@@ -1025,6 +1093,10 @@ final class WP_Newslatter_Campaigns_Plugin {
             $params[] = $state['filter'];
         }
 
+        if (!empty($state['group'])) {
+            $where[] = "id IN (SELECT subscriber_id FROM {$this->table('subscriber_lists')} WHERE list_id=%d)";
+            $params[] = $state['group'];
+        }
         $where_sql = ' WHERE ' . implode(' AND ', $where);
         $total = (int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table}{$where_sql}", $params));
         $total_pages = max(1, (int)ceil($total / $state['per_page']));
@@ -1080,6 +1152,9 @@ final class WP_Newslatter_Campaigns_Plugin {
             echo '<option value="' . esc_attr($value) . '" ' . selected($state['filter'], $value, false) . '>' . esc_html($label) . '</option>';
         }
         echo '</select></label>';
+        echo '<label><span>Group</span><select name="subscriber_group"><option value="0">All groups</option>';
+        foreach ($this->configured_lists(false) as $id=>$list) echo '<option value="'.absint($id).'" '.selected($state['group'],$id,false).'>'.esc_html($list['name']).'</option>';
+        echo '</select></label>';
         echo '<label class="wpnc-subscriber-per-page"><span>Rows per page</span><input type="number" name="subscriber_per_page" min="1" max="500" step="1" value="' . absint($state['per_page']) . '"></label>';
         echo '<div class="wpnc-subscriber-filter-actions"><button class="button button-primary" type="submit">Apply</button><a class="button" href="' . esc_url($clear_url) . '">Clear</a></div>';
         echo '<strong class="wpnc-subscriber-result-count">' . esc_html(number_format_i18n($total)) . ' result' . ($total === 1 ? '' : 's') . '</strong>';
@@ -1110,7 +1185,7 @@ final class WP_Newslatter_Campaigns_Plugin {
     public function page_subscribers() {
         global $wpdb;
         $this->admin_wrap_start(__('Subscribers', 'wp-newslatter-campaigns'));
-        $active = (int)$wpdb->get_var("SELECT COUNT(*) FROM {$this->table('subscribers')} WHERE is_demo=0 AND enabled=1");
+        $active = (int)$wpdb->get_var("SELECT COUNT(*) FROM {$this->table('subscribers')} WHERE is_demo=0 AND enabled=1 AND status='subscribed'");
         $disabled = (int)$wpdb->get_var("SELECT COUNT(*) FROM {$this->table('subscribers')} WHERE is_demo=0 AND enabled=0");
         echo '<div class="wpnc-cards wpnc-cards-compact"><div><strong>' . esc_html($active) . '</strong><span>Active subscribers</span></div><div><strong>' . esc_html($disabled) . '</strong><span>Disabled subscribers</span></div></div>';
         echo '<details class="wpnc-card wpnc-admin-accordion wpnc-add-subscriber-accordion"><summary><span class="wpnc-admin-accordion__icon" aria-hidden="true"></span><span class="wpnc-admin-accordion__heading"><strong>Add subscriber manually</strong><small>Create one regular subscriber without leaving this screen.</small></span><span class="wpnc-admin-accordion__action wpnc-admin-accordion__action-open">Open form</span><span class="wpnc-admin-accordion__action wpnc-admin-accordion__action-close">Close form</span></summary><div class="wpnc-admin-accordion__body"><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="wpnc-form-stack wpnc-compact-subscriber-form">';
@@ -1192,9 +1267,9 @@ final class WP_Newslatter_Campaigns_Plugin {
                 echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_save_campaign"><input type="hidden" name="id" value="' . absint($edit_id) . '">';
                 echo '<label class="wpnc-label">Subject</label><input class="widefat wpnc-input" name="subject" value="' . esc_attr($row->subject) . '" required>';
                 echo '<label class="wpnc-label">Preheader / title</label><input class="widefat wpnc-input" name="title" value="' . esc_attr($row->title) . '">';
-                echo '<label class="wpnc-label">Audience</label><select class="widefat wpnc-input" name="list_id"><option value="0" ' . selected(absint($row->list_id), 0, false) . '>All active subscribers</option>';
-                foreach ($this->configured_lists(false) as $list_id => $list) echo '<option value="' . absint($list_id) . '" ' . selected(absint($row->list_id), absint($list_id), false) . '>' . esc_html($list['name']) . '</option>';
-                echo '</select><p class="description">List membership is managed from <a href="' . esc_url(admin_url('admin.php?page=newsletter_subscription_lists')) . '">Lists</a>.</p>';
+                $this->render_audience_groups($row->list_id);
+
+
                 echo '<label class="wpnc-label">HTML source</label><textarea name="html" rows="24" class="large-text code wpnc-source">' . esc_textarea($row->html) . '</textarea>';
                 echo '<p><button class="button button-primary button-hero">Save campaign</button></p></form></div>';
                 echo '<div class="wpnc-card"><h2>Preview and testing</h2><p class="description">Preview with test placeholders. Send a single proof email before sending to subscribers.</p>';
@@ -1264,8 +1339,8 @@ final class WP_Newslatter_Campaigns_Plugin {
                     $send_live_class = 'button button-primary' . (!$active_live_edit ? ' disabled' : '');
                     $send_live_attrs = !$active_live_edit
                         ? ' aria-disabled="true" onclick="return false;"'
-                        : ' onclick="return confirm(\'Send this campaign now to ' . absint($active_live_edit) . ' eligible recipient(s) in ' . esc_js($this->list_label(absint($row->list_id))) . '?\')"';
-                    echo '<div class="wpnc-card wpnc-live-ready-card"><h2>Campaign is Draft</h2><p>This campaign is targeted to <strong>' . esc_html($this->list_label(absint($row->list_id))) . '</strong> and currently has <strong>' . absint($active_live_edit) . '</strong> eligible recipient(s). Repeated testing remains available through Demo Subscribers.</p><a class="' . esc_attr($send_live_class) . '" href="' . esc_url($send_live) . '"' . $send_live_attrs . '>Send live</a></div>';
+                        : ' onclick="return confirm(\'Send this campaign now to ' . absint($active_live_edit) . ' eligible recipient(s) in ' . esc_js($this->audience_label($row->list_id)) . '?\')"';
+                    echo '<div class="wpnc-card wpnc-live-ready-card"><h2>Campaign is Draft</h2><p>This campaign is targeted to <strong>' . esc_html($this->audience_label($row->list_id)) . '</strong> and currently has <strong>' . absint($active_live_edit) . '</strong> eligible recipient(s). Repeated testing remains available through Demo Subscribers.</p><a class="' . esc_attr($send_live_class) . '" href="' . esc_url($send_live) . '"' . $send_live_attrs . '>Send live</a></div>';
                 }
 
                 if ($this->current_user_can_reset_campaigns() && $has_send_history) {
@@ -1297,9 +1372,9 @@ final class WP_Newslatter_Campaigns_Plugin {
             $has_history = ((int)$r->sent > 0 || (int)$r->total > 0 || in_array($r->status, array('sending','sent','error'), true));
             $send = wp_nonce_url(admin_url('admin-post.php?action=wp_newslatter_campaigns_send_campaign&id=' . absint($r->id)), 'wp_newslatter_campaigns_send_' . absint($r->id));
             $campaign_audience_count = $this->campaign_recipient_count($r);
-            $confirm_send = 'Send this campaign now to ' . absint($campaign_audience_count) . ' eligible recipient(s) in ' . $this->list_label(absint($r->list_id)) . '?';
+            $confirm_send = 'Send this campaign now to ' . absint($campaign_audience_count) . ' eligible recipient(s) in ' . $this->audience_label($r->list_id) . '?';
             $resume = wp_nonce_url(admin_url('admin-post.php?action=wp_newslatter_campaigns_resume_campaign&id=' . absint($r->id)), 'wp_newslatter_campaigns_resume_' . absint($r->id));
-            echo '<tr><td><strong>' . esc_html($r->subject ?: $r->title) . '</strong><br><small>ID ' . absint($r->id) . '</small></td><td><span class="wpnc-pill wpnc-pill-' . esc_attr($r->status) . '">' . esc_html($r->status) . '</span></td><td>' . esc_html($this->list_label(absint($r->list_id))) . '<br><small>' . absint($campaign_audience_count) . ' eligible now</small></td><td>' . esc_html($r->type) . '</td><td><div class="wpnc-progress"><span style="width:' . esc_attr($progress) . '%"></span></div><small>' . esc_html($r->sent) . ' sent' . ($pending ? ' / ' . esc_html($pending) . ' queued' : '') . ($failed ? ' / ' . esc_html($failed) . ' failed' : '') . '</small></td><td>' . esc_html($r->open_count) . ' opens / ' . esc_html($r->click_count) . ' clicks</td><td>' . esc_html($r->updated) . '</td><td class="wpnc-table-actions"><a class="button button-primary" href="' . esc_url($edit) . '">Edit / test</a><form class="wpnc-inline-action-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+            echo '<tr><td><strong>' . esc_html($r->subject ?: $r->title) . '</strong><br><small>ID ' . absint($r->id) . '</small></td><td><span class="wpnc-pill wpnc-pill-' . esc_attr($r->status) . '">' . esc_html($r->status) . '</span></td><td>' . esc_html($this->audience_label($r->list_id)) . '<br><small>' . absint($campaign_audience_count) . ' eligible now</small></td><td>' . esc_html($r->type) . '</td><td><div class="wpnc-progress"><span style="width:' . esc_attr($progress) . '%"></span></div><small>' . esc_html($r->sent) . ' sent' . ($pending ? ' / ' . esc_html($pending) . ' queued' : '') . ($failed ? ' / ' . esc_html($failed) . ' failed' : '') . '</small></td><td>' . esc_html($r->open_count) . ' opens / ' . esc_html($r->click_count) . ' clicks</td><td>' . esc_html($r->updated) . '</td><td class="wpnc-table-actions"><a class="button button-primary" href="' . esc_url($edit) . '">Edit / test</a><form class="wpnc-inline-action-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
             wp_nonce_field('wp_newslatter_campaigns_send_demo_subscribers_' . absint($r->id));
             echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_send_demo_subscribers"><input type="hidden" name="id" value="' . absint($r->id) . '"><input type="hidden" name="return_to" value="list"><button type="submit" class="button wpnc-button-demo"' . (!$active_demo ? ' disabled aria-disabled="true" title="Add or activate a demo subscriber first"' : '') . '>Send to demo</button></form>';
             if ($pending) echo '<a class="button" href="' . esc_url($resume) . '">Resume now</a>';
@@ -1380,9 +1455,9 @@ final class WP_Newslatter_Campaigns_Plugin {
         echo '<textarea hidden id="wpnc-builder-json" name="builder_json">' . esc_textarea(wp_json_encode($defaults)) . '</textarea>';
         echo '<div class="wpnc-builder-layout"><div class="wpnc-builder-editor">';
         echo '<div class="wpnc-builder-meta"><label>Subject<input type="text" name="subject" class="widefat" placeholder="Email subject" required></label><label>Preheader<input type="text" name="preheader" class="widefat" placeholder="Short inbox preview text"></label>';
-        echo '<label>Audience<select name="list_id" class="widefat"><option value="0">All active subscribers</option>';
-        foreach ($this->configured_lists(false) as $list_id => $list) echo '<option value="' . absint($list_id) . '">' . esc_html($list['name']) . '</option>';
-        echo '</select></label><div class="wpnc-builder-color-row"><label>Accent<input type="color" name="accent" value="#2271b1"></label><label>Email background<input type="color" name="background" value="#f0f0f1"></label></div></div>';
+        $this->render_audience_groups();
+        echo '<div class="wpnc-builder-color-row"><label>Accent<input type="color" name="accent" value="#2271b1"></label><label>Email background<input type="color" name="background" value="#f0f0f1"></label></div></div>';
+
         echo '<div class="wpnc-block-inserter" aria-label="Add email block"><strong>Add block</strong><button type="button" class="button" data-wpnc-add-block="heading">Heading</button><button type="button" class="button" data-wpnc-add-block="paragraph">Text</button><button type="button" class="button" data-wpnc-add-block="image">Image</button><button type="button" class="button" data-wpnc-add-block="button">Button</button><button type="button" class="button" data-wpnc-add-block="divider">Divider</button><button type="button" class="button" data-wpnc-add-block="spacer">Spacer</button><button type="button" class="button" data-wpnc-add-block="html">Custom HTML</button></div>';
         echo '<div id="wpnc-builder-blocks" class="wpnc-builder-blocks"></div><p class="description">Personalisation tokens: <code>{name}</code>, <code>{first_name}</code>, <code>{last_name}</code>, <code>{email}</code>. The generated footer includes the subscriber unsubscribe link automatically.</p>';
         echo '</div><div class="wpnc-builder-preview-panel"><div class="wpnc-builder-preview-toolbar"><strong>Email preview</strong><button type="button" class="button" id="wpnc-builder-refresh">Refresh</button></div><div class="wpnc-builder-preview"><iframe id="wpnc-builder-preview" title="Email builder preview"></iframe></div></div></div>';
@@ -1463,8 +1538,8 @@ final class WP_Newslatter_Campaigns_Plugin {
         global $wpdb;
         $subject = sanitize_text_field(wp_unslash($_POST['subject'] ?? ''));
         $preheader = sanitize_text_field(wp_unslash($_POST['preheader'] ?? ''));
-        $list_id = absint($_POST['list_id'] ?? 0);
-        if ($list_id && !isset($this->configured_lists(false)[$list_id])) $list_id = 0;
+        $list_id = $this->requested_audience();
+        if (is_wp_error($list_id)) $this->redirect_admin('wp-newslatter-campaigns-campaigns', '', $list_id->get_error_message());
         $raw_json = (string)wp_unslash($_POST['builder_json'] ?? '');
         $blocks = json_decode($raw_json, true);
         if ($subject === '' || !is_array($blocks)) $this->redirect_admin('wp-newslatter-campaigns-upload', '', 'A subject and valid builder content are required.');
@@ -1472,7 +1547,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $background = $this->builder_color(wp_unslash($_POST['background'] ?? '#f0f0f1'), '#f0f0f1');
         $html = $this->build_email_html_from_blocks($subject, $preheader, $blocks, $accent, $background);
         $options = array('builder'=>1,'preheader'=>$preheader,'blocks'=>$blocks,'accent'=>$accent,'background'=>$background);
-        $wpdb->insert($this->table('campaigns'), array('title'=>$preheader !== '' ? $preheader : $subject,'subject'=>$subject,'html'=>$html,'status'=>'draft','type'=>'block-email-builder','list_id'=>$list_id ? (string)$list_id : '','options'=>maybe_serialize($options),'created'=>current_time('mysql'),'updated'=>current_time('mysql')));
+        $wpdb->insert($this->table('campaigns'), array('title'=>$preheader !== '' ? $preheader : $subject,'subject'=>$subject,'html'=>$html,'status'=>'draft','type'=>'block-email-builder','list_id'=>(string)$list_id,'options'=>maybe_serialize($options),'created'=>current_time('mysql'),'updated'=>current_time('mysql')));
         $id = absint($wpdb->insert_id);
         if (!$id) $this->redirect_admin('wp-newslatter-campaigns-upload', '', 'The campaign could not be created.');
         $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, 'Email HTML generated and draft campaign created.');
@@ -1529,9 +1604,12 @@ final class WP_Newslatter_Campaigns_Plugin {
 
     public function page_import() {
         $this->admin_wrap_start(__('Import / Export', 'wp-newslatter-campaigns'));
-        echo '<div class="wpnc-upload-grid"><div class="wpnc-card"><h2>Subscriber CSV import</h2><p>Columns supported: email, first_name/name, last_name/surname, status.</p><form method="post" enctype="multipart/form-data" action="' . esc_url(admin_url('admin-post.php')) . '" class="wpnc-form-stack">';
+        echo '<div class="wpnc-upload-grid"><div class="wpnc-card"><h2>Subscriber CSV import</h2><p>Columns: email, first_name/name, last_name, status, enabled, group, language, country, source, and legacy List N flags. Existing contacts retain their status and token. New contacts are inactive unless explicitly authorised.</p><form method="post" enctype="multipart/form-data" action="' . esc_url(admin_url('admin-post.php')) . '" class="wpnc-form-stack">';
         wp_nonce_field('wp_newslatter_campaigns_import_csv');
-        echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_import_csv"><label>CSV file<input type="file" name="csv" accept=".csv,text/csv" required></label><button class="button button-primary">Import subscribers</button></form></div>';
+        echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_import_csv"><label>CSV file<input type="file" name="csv" accept=".csv,text/csv" required></label>'; // end CSV file control
+        echo '<label>Import group<select name="import_group"><option value="0">Use group column / legacy List N columns</option>';
+        foreach ($this->configured_lists(false) as $id=>$list) echo '<option value="' . absint($id) . '">' . esc_html($list['name']) . '</option>';
+        echo '</select></label><label><input type="checkbox" name="authorised_import" value="1"> I have verified permission or another applicable legal basis for any new subscribed records.</label><p class="description">Unconfirmed/disabled rows stay inactive even when checked. Reimports merge group memberships without reactivating unsubscribed or bounced contacts.</p><button class="button button-primary">Import subscribers</button></form></div>';
         echo '<div class="wpnc-card"><h2>Campaign JSON import</h2><p>Imports complete campaign subjects, HTML, text, status, statistics and options from a WP campaign export.</p><form method="post" enctype="multipart/form-data" action="' . esc_url(admin_url('admin-post.php')) . '" class="wpnc-form-stack">';
         wp_nonce_field('wp_newslatter_campaigns_import_campaigns');
         echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_import_campaigns"><label>Campaign export JSON<input type="file" name="campaigns_json" accept=".json,application/json" required></label><button class="button button-primary">Import campaigns</button></form></div></div>';
@@ -1568,6 +1646,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         echo '<tr><th>Automatic retries</th><td><input type="number" name="send_max_retries" min="0" max="10" value="' . absint($s['send_max_retries']) . '"><p class="description">Retries temporary wp_mail failures; permanently failed recipients remain visible in campaign progress.</p></td></tr>';
         echo '<tr><th>Retry delay</th><td><input type="number" name="send_retry_delay" min="60" max="86400" value="' . absint($s['send_retry_delay']) . '"> seconds<p class="description">Recommended: 900 seconds (15 minutes), with a longer delay after each attempt.</p></td></tr>';
         echo '<tr><th>Pause between messages</th><td><input type="number" name="send_batch_pause_ms" min="0" max="2000" value="' . absint($s['send_batch_pause_ms']) . '"> milliseconds<p class="description">Recommended: 100 ms. A small pause protects the site mail queue while keeping large sends moving.</p></td></tr>';
+        echo '<tr><th>Engagement tracking</th><td><label><input type="checkbox" name="track_engagement" value="1" ' . checked($s['track_engagement'],1,false) . '> Enable open pixels and click redirects (review privacy requirements first)</label></td></tr>';
         echo '<tr><th>Email footer text</th><td><textarea class="large-text" rows="3" name="footer_text">' . esc_textarea($s['footer_text']) . '</textarea><p class="description">Keep your organisation identity and postal/contact information here. Every live email also receives a visible unsubscribe link and List-Unsubscribe headers.</p></td></tr>';
         echo '</table>';
         echo '</div>';
@@ -1599,11 +1678,15 @@ final class WP_Newslatter_Campaigns_Plugin {
 
     private function render_smtp_test_panel($s) {
         $enabled = !empty($s['smtp_enabled']);
+        echo '<div class="wpnc-card"><h2>Sender authentication checks</h2><p>Check published DNS records for the effective custom SMTP From and envelope domains. A published record is not proof that the message passes authentication. For WordPress transport, verify the effective sender in a received proof.</p><form method="post" action="'.esc_url(admin_url('admin-post.php')).'" class="wpnc-inline">';
+        wp_nonce_field('wp_newslatter_campaigns_check_dns');
+        echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_check_dns"><label>DKIM selector (from SMTP provider, optional) <input name="dkim_selector" class="regular-text" placeholder="selector1"></label><button class="button">Check sender DNS</button></form><p>After a proof, check SPF, DKIM and DMARC in the receiving mailbox and review spam/complaint and reputation reports in your provider dashboard. No DNS check guarantees inbox placement or checks every blacklist.</p></div>';
         echo '<div class="wpnc-card wpnc-smtp-test-card"><h2>Mail transport test</h2>';
         if (!$enabled) {
             echo '<p>Custom SMTP is currently <strong>disabled</strong>. Newsletter mail will use WordPress <code>wp_mail()</code> and any existing site mail/SMTP plugin.</p><p class="description">Enable and save Custom SMTP above only if you want this plugin to own the newsletter SMTP connection.</p></div>';
             return;
         }
+        echo '<p><strong>Deliverability:</strong> Verify SPF, DKIM and DMARC with your SMTP provider. Send a proof to your own Gmail/Outlook mailbox and inspect Authentication-Results and Inbox/Junk. SMTP acceptance does not prove inbox placement. <a href="https://support.google.com/mail/answer/81126" target="_blank" rel="noopener noreferrer">Sender guidelines</a>.</p>';
         echo '<p>Send one HTML message through the saved custom SMTP connection. The result is written to the delivery log below.</p><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="wpnc-inline">';
         wp_nonce_field('wp_newslatter_campaigns_test_smtp');
         echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_test_smtp"><input type="email" name="test_email" class="regular-text" value="' . esc_attr(get_option('admin_email')) . '" required><button class="button button-primary">Send SMTP test</button></form></div>';
@@ -1624,7 +1707,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $rows = $wpdb->get_results("SELECT l.*,c.subject campaign_subject FROM {$table} l LEFT JOIN {$campaigns} c ON c.id=l.campaign_id ORDER BY l.id DESC LIMIT 100");
         $transport = $this->mail_transport_status();
         $log_help = $transport['key'] === 'custom-smtp'
-            ? 'Shows the recipient-by-recipient send result. <strong>SMTP accepted</strong> means the configured SMTP server accepted the message transaction through WordPress PHPMailer.'
+            ? 'Shows the recipient-by-recipient send result. <strong>SMTP accepted</strong> means the configured SMTP server accepted the message transaction through an isolated PHPMailer connection. SMTP acceptance is not inbox placement.'
             : 'Shows the recipient-by-recipient handoff to WordPress. <strong>WordPress accepted</strong> means <code>wp_mail()</code> accepted the message; check the active site mail or queue plugin for its queued and final delivery status.';
         echo '<div class="wpnc-card wpnc-delivery-log-card"><div class="wpnc-log-heading"><div><h2>Sending and delivery log</h2><p>' . wp_kses_post($log_help) . '</p></div><div class="wpnc-toolbar"><a class="button" href="' . esc_url(add_query_arg('wpnc_log_refresh', time(), admin_url('admin.php?page=wp-newslatter-campaigns-settings')) . '#wpnc-delivery-log') . '">Refresh log</a><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" onsubmit="return confirm(\'Clear the visible WP delivery history? Campaign queue data is not removed.\')">';
         wp_nonce_field('wp_newslatter_campaigns_clear_delivery_logs');
@@ -1669,6 +1752,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $s['from_email'] = sanitize_email(wp_unslash($_POST['from_email'] ?? $s['from_email']));
         foreach (array('woocommerce_checkout_optin','wp_user_optin','privacy_checkbox','double_optin','welcome_email_enabled','cf7_optin','subscribe_on_comment','popup_enabled') as $k) $s[$k] = !empty($_POST[$k]) ? 1 : 0;
         $s['smtp_enabled'] = !empty($_POST['smtp_enabled']) ? 1 : 0;
+        $s['track_engagement'] = !empty($_POST['track_engagement']) ? 1 : 0;
         $s['smtp_force_aligned_from'] = !empty($_POST['smtp_force_aligned_from']) ? 1 : 0;
         $s['smtp_port'] = max(1, min(65535, absint($_POST['smtp_port'] ?? $s['smtp_port'])));
         $secure = sanitize_key(wp_unslash($_POST['smtp_secure'] ?? $s['smtp_secure']));
@@ -1688,6 +1772,31 @@ final class WP_Newslatter_Campaigns_Plugin {
         $this->redirect_admin('wp-newslatter-campaigns-settings', !empty($s['smtp_enabled']) ? 'Settings saved. Custom SMTP is enabled for newsletter mail.' : 'Settings saved. Newsletter mail will use the WordPress mail stack.');
     }
 
+
+    public function check_sender_dns() {
+        if (!current_user_can('manage_options')) wp_die('Forbidden');
+        check_admin_referer('wp_newslatter_campaigns_check_dns');
+        $identity = $this->local_smtp_sender_identity();
+        $from = $this->email_domain($identity['header_from']);
+        $envelope = $this->email_domain($identity['envelope_from']);
+        $selector = trim(sanitize_text_field(wp_unslash($_POST['dkim_selector'] ?? '')));
+        if (!$from || !$envelope || ($selector !== '' && !preg_match('/^[a-zA-Z0-9_-]{1,63}$/',$selector))) $this->redirect_admin('wp-newslatter-campaigns-settings','','Invalid sender address or DKIM selector.');
+        if (!function_exists('dns_get_record')) $this->redirect_admin('wp-newslatter-campaigns-settings','','DNS lookups are not available on this server.');
+        $lookup = static function($name,$prefix) {
+            $records = @dns_get_record($name,DNS_TXT);
+            if ($records === false) return 'lookup failed';
+            $count = 0;
+            foreach ($records as $record) {
+                $txt = $record['txt'] ?? implode('', $record['entries'] ?? array());
+                if (stripos($txt,$prefix) === 0) $count++;
+            }
+            return $count === 1 ? 'record found (not validated)' : ($count > 1 ? 'multiple records; review configuration' : 'not found at queried name');
+        };
+        $message = 'SPF ('.$envelope.'): '.$lookup($envelope,'v=spf1').'; DMARC ('.$from.'): '.$lookup('_dmarc.'.$from,'v=DMARC1').'; DKIM: ';
+        $message .= $selector ? $lookup($selector.'._domainkey.'.$from,'v=DKIM1').' (CNAME/delegated selectors may require provider verification)' : 'selector not supplied';
+        $message .= '. From/envelope exact-domain alignment: '.($identity['aligned'] ? 'yes' : 'no; check provider alignment').'. Verify actual message Authentication-Results.';
+        $this->redirect_admin('wp-newslatter-campaigns-settings',$message);
+    }
 
     public function test_custom_smtp() {
         if (!current_user_can('manage_options')) wp_die('Forbidden');
@@ -2099,7 +2208,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $table = $this->table('subscribers');
         $email = sanitize_email($data['email'] ?? '');
         if (!$email) return 0;
-        $existing_row = $wpdb->get_row($wpdb->prepare("SELECT id,token,created,lists,is_demo FROM $table WHERE email=%s", $email));
+        $existing_row = $wpdb->get_row($wpdb->prepare("SELECT id,token,created,lists,is_demo,status,enabled FROM $table WHERE email=%s", $email));
         $existing = $existing_row ? (int)$existing_row->id : 0;
         $is_demo = array_key_exists('is_demo', $data) ? (!empty($data['is_demo']) ? 1 : 0) : ($existing_row ? (int)$existing_row->is_demo : 0);
         if (array_key_exists('lists', $data)) {
@@ -2117,7 +2226,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             'first_name' => sanitize_text_field($data['first_name'] ?? ''),
             'last_name' => sanitize_text_field($data['last_name'] ?? ''),
             'status' => $this->normalize_subscriber_status($data['status'] ?? 'subscribed'),
-            'token' => sanitize_text_field($data['token'] ?? ($existing_row && $existing_row->token !== '' ? $existing_row->token : wp_generate_password(20, false))),
+            'token' => $existing_row && $existing_row->token !== '' ? $existing_row->token : (!empty($data['token']) ? sanitize_text_field($data['token']) : wp_generate_password(40, false, false)),
             'source' => sanitize_text_field($data['source'] ?? ''),
             'language' => sanitize_text_field($data['language'] ?? ''),
             'ip' => sanitize_text_field($data['ip'] ?? ''),
@@ -2131,11 +2240,14 @@ final class WP_Newslatter_Campaigns_Plugin {
         if (array_key_exists('enabled', $data)) $row['enabled'] = !empty($data['enabled']) ? 1 : 0;
         if (array_key_exists('is_demo', $data)) $row['is_demo'] = $is_demo;
         if ($existing) {
-            $wpdb->update($table, $row, array('id'=>$existing));
+            if (in_array($existing_row->status,array('unsubscribed','bounced'),true) && ($data['source'] ?? '') !== 'form') {
+                $row['status'] = $existing_row->status; $row['enabled'] = 0;
+            }
+            if ($wpdb->update($table, $row, array('id'=>$existing)) === false) return 0;
             $this->sync_subscriber_lists($existing, $list_ids);
             return $existing;
         }
-        $wpdb->insert($table, $row);
+        if ($wpdb->insert($table, $row) === false) return 0;
         $subscriber_id = (int)$wpdb->insert_id;
         if ($subscriber_id) $this->sync_subscriber_lists($subscriber_id, $list_ids);
         return $subscriber_id;
@@ -2282,7 +2394,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $html = wp_unslash($_POST['html'] ?? '');
         if (empty($html) && !empty($_FILES['campaign_file']['tmp_name'])) $html = file_get_contents($_FILES['campaign_file']['tmp_name']);
         if (!$subject || trim((string)$html) === '') $this->redirect_admin('wp-newslatter-campaigns-upload', '', 'Subject and HTML are required.');
-        $wpdb->insert($this->table('campaigns'), array('title'=>$subject,'subject'=>$subject,'html'=>$html,'status'=>'draft','type'=>'html-upload','created'=>current_time('mysql'),'updated'=>current_time('mysql')));
+        $wpdb->insert($this->table('campaigns'), array('title'=>$subject,'subject'=>$subject,'html'=>$html,'status'=>'draft','list_id'=>'none','type'=>'html-upload','created'=>current_time('mysql'),'updated'=>current_time('mysql')));
         $this->redirect_admin('wp-newslatter-campaigns-campaigns', 'Campaign created');
     }
 
@@ -2346,7 +2458,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $last = array('competition'=>$competition,'version'=>$version,'base_url'=>trailingslashit($version_url),'html_url'=>$html_url,'html'=>$processed['html'],'images_count'=>$images_count,'ignored_count'=>$ignored_count,'imported_at'=>current_time('mysql'),'cleanup_duration'=>$cleanup_duration,'report'=>$processed['report'],'subject'=>$subject);
         update_option(self::UPLOAD_LAST_OPTION, $last, false);
         if (!empty($_POST['create_campaign'])) {
-            $wpdb->insert($this->table('campaigns'), array('title'=>$subject,'subject'=>$subject,'html'=>$processed['html'],'status'=>'draft','type'=>'design-upload','options'=>maybe_serialize(array('upload_url'=>$html_url,'upload_folder'=>$competition,'upload_version'=>$version)),'created'=>current_time('mysql'),'updated'=>current_time('mysql')));
+            $wpdb->insert($this->table('campaigns'), array('title'=>$subject,'subject'=>$subject,'html'=>$processed['html'],'status'=>'draft','list_id'=>'none','type'=>'design-upload','options'=>maybe_serialize(array('upload_url'=>$html_url,'upload_folder'=>$competition,'upload_version'=>$version)),'created'=>current_time('mysql'),'updated'=>current_time('mysql')));
         }
         $this->redirect_admin('wp-newslatter-campaigns-upload', 'Campaign imported as ' . $version . '. ' . $images_count . ' image files copied. HTML cleaned in ' . $cleanup_duration . '.');
     }
@@ -2358,7 +2470,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $last = get_option(self::UPLOAD_LAST_OPTION, array());
         if (!is_array($last) || empty($last['html'])) $this->redirect_admin('wp-newslatter-campaigns-upload', '', 'No processed upload is available.');
         $subject = sanitize_text_field(wp_unslash($_POST['subject'] ?? '')) ?: ($last['subject'] ?? $last['competition'] ?? 'Newsletter campaign');
-        $wpdb->insert($this->table('campaigns'), array('title'=>$subject,'subject'=>$subject,'html'=>$last['html'],'status'=>'draft','type'=>'design-upload','options'=>maybe_serialize(array('upload_url'=>$last['html_url'] ?? '', 'upload_folder'=>$last['competition'] ?? '', 'upload_version'=>$last['version'] ?? '')),'created'=>current_time('mysql'),'updated'=>current_time('mysql')));
+        $wpdb->insert($this->table('campaigns'), array('title'=>$subject,'subject'=>$subject,'html'=>$last['html'],'status'=>'draft','list_id'=>'none','type'=>'design-upload','options'=>maybe_serialize(array('upload_url'=>$last['html_url'] ?? '', 'upload_folder'=>$last['competition'] ?? '', 'upload_version'=>$last['version'] ?? '')),'created'=>current_time('mysql'),'updated'=>current_time('mysql')));
         $this->redirect_admin('wp-newslatter-campaigns-campaigns', 'Draft campaign created from latest upload.');
     }
 
@@ -2614,31 +2726,62 @@ final class WP_Newslatter_Campaigns_Plugin {
     public function import_csv() {
         if (!current_user_can('manage_options')) wp_die('Forbidden');
         check_admin_referer('wp_newslatter_campaigns_import_csv');
-        if (empty($_FILES['csv']['tmp_name']) || !is_uploaded_file($_FILES['csv']['tmp_name'])) $this->redirect_admin('wp-newslatter-campaigns-import', '', 'Choose a subscriber CSV file.');
+        global $wpdb;
+        $page = 'wp-newslatter-campaigns-import';
+        if (empty($_FILES['csv']['tmp_name']) || !is_uploaded_file($_FILES['csv']['tmp_name'])) $this->redirect_admin($page, '', 'Choose a subscriber CSV file.');
         $fh = fopen($_FILES['csv']['tmp_name'], 'r');
-        if (!$fh) $this->redirect_admin('wp-newslatter-campaigns-import', '', 'The CSV file could not be opened.');
+        if (!$fh) $this->redirect_admin($page, '', 'The CSV file could not be opened.');
         $sample = (string)fgets($fh);
         $delimiter = substr_count($sample, ';') > substr_count($sample, ',') ? ';' : ',';
         rewind($fh);
-        $header = fgetcsv($fh, 0, $delimiter);
-        if (!$header) { fclose($fh); $this->redirect_admin('wp-newslatter-campaigns-import', '', 'The CSV header is missing.'); }
+        $header = fgetcsv($fh, 0, $delimiter, '"', '');
+        if (!$header) { fclose($fh); $this->redirect_admin($page, '', 'CSV header missing.'); }
         $header[0] = preg_replace('/^\xEF\xBB\xBF/', '', (string)$header[0]);
-        $normalised = array_map(function($value){ return strtolower(trim((string)$value)); }, $header);
-        $map = array_flip($normalised); $count = 0;
-        while (($row = fgetcsv($fh, 0, $delimiter)) !== false) {
-            $get = function($names, $default = '') use ($row, $map) {
-                foreach ((array)$names as $name) if (isset($map[$name]) && isset($row[$map[$name]])) return $row[$map[$name]];
+        $normalised = array_map(function($v){ return strtolower(trim((string)$v)); }, $header);
+        $map = array_flip($normalised);
+        if (!isset($map['email'])) { fclose($fh); $this->redirect_admin($page, '', 'CSV must contain an email column.'); }
+        $selected = absint($_POST['import_group'] ?? 0);
+        $groups = $this->configured_lists(false);
+        if ($selected && !isset($groups[$selected])) { fclose($fh); $this->redirect_admin($page,'','Invalid group selected.'); }
+        $authorised = !empty($_POST['authorised_import']);
+        $created = $merged = $skipped = $failed = 0;
+        $table = $this->table('subscribers');
+        while (($row = fgetcsv($fh, 0, $delimiter, '"', '')) !== false) {
+            $get = function($names, $default = '') use ($row,$map) {
+                foreach ((array)$names as $name) if (isset($map[$name],$row[$map[$name]])) return trim((string)$row[$map[$name]]);
                 return $default;
             };
-            $email = sanitize_email($get('email'));
-            if (!$email || !is_email($email)) continue;
+            $raw = $get('email'); $email = sanitize_email($raw);
+            if ($raw !== $email || !is_email($email) || $this->is_domain_blocked($email)) { $skipped++; continue; }
             $lists = array();
-            foreach ($normalised as $index=>$name) if (preg_match('/^list\s+(\d+)$/', $name, $m) && !empty($row[$index]) && (string)$row[$index] !== '0') $lists[] = (int)$m[1];
-            $this->upsert_subscriber(array('source_id'=>absint($get(array('id','source_id'),0)),'email'=>$email,'first_name'=>$get(array('first_name','name')),'last_name'=>$get(array('last_name','surname')),'status'=>$get('status','subscribed'),'token'=>$get('token'),'source'=>$get(array('source','referrer'),'csv'),'language'=>$get('language'),'ip'=>$get('ip'),'country'=>$get('country'),'lists'=>$lists,'wp_user_id'=>absint($get(array('wp user id','wp_user_id'),0)),'enabled'=>(int)$get('enabled',1) !== 0 ? 1 : 0,'is_demo'=>(int)$get(array('is_demo','demo'),0) !== 0 ? 1 : 0,'created'=>$get(array('created','date'),current_time('mysql')),'updated'=>$get(array('updated','last activity'),current_time('mysql'))));
-            $count++;
+            if ($selected) $lists[] = $selected;
+            else {
+                $group = $get(array('group','list'));
+                if ($group !== '') {
+                    $gid = $this->group_id_by_name($group);
+                    if (!$gid) { $skipped++; continue; }
+                    $lists[] = $gid;
+                }
+                foreach ($normalised as $i=>$name) if (preg_match('/^list\s+(\d+)$/',$name,$m) && !empty($row[$i]) && isset($groups[(int)$m[1]])) $lists[] = (int)$m[1];
+            }
+            $existing = $wpdb->get_row($wpdb->prepare("SELECT id,lists,is_demo,token FROM {$table} WHERE email=%s",$email));
+            if ($existing) {
+                if ((int)$existing->is_demo) { $skipped++; continue; }
+                $ids = $this->normalize_list_ids(array_merge($lists,$this->normalize_list_ids($existing->lists),$this->subscriber_list_ids($existing->id)));
+                $update = array('lists'=>maybe_serialize($ids),'updated'=>current_time('mysql'));
+                if (empty($existing->token)) $update['token'] = wp_generate_password(40,false,false);
+                if ($wpdb->update($table,$update,array('id'=>$existing->id)) === false) { $failed++; continue; }
+                $this->sync_subscriber_lists($existing->id,$ids); $merged++; continue;
+            }
+            $status = strtolower($get('status','unconfirmed'));
+            if (!in_array($status,array('subscribed','unconfirmed','unsubscribed','bounced'),true)) $status = 'unconfirmed';
+            if ($status === 'subscribed' && !$authorised) $status = 'unconfirmed';
+            $enabled = $status === 'subscribed' && $authorised && $get('enabled','1') === '1' ? 1 : 0;
+            $id = $this->upsert_subscriber(array('email'=>$email,'first_name'=>$get(array('first_name','name')),'last_name'=>$get(array('last_name','surname')),'status'=>$status,'enabled'=>$enabled,'is_demo'=>0,'source'=>$get('source','csv'),'language'=>$get('language'),'country'=>$get('country'),'lists'=>$lists));
+            if ($id) $created++; else $failed++;
         }
         fclose($fh);
-        $this->redirect_admin('wp-newslatter-campaigns-import', 'Imported ' . $count . ' subscribers');
+        $this->redirect_admin($page, "Created {$created}; existing contacts merged {$merged}; skipped {$skipped}; failed {$failed}. Existing subscription states preserved.");
     }
 
     public function export_csv() {
@@ -2709,10 +2852,10 @@ final class WP_Newslatter_Campaigns_Plugin {
         $subject = sanitize_text_field(wp_unslash($_POST['subject'] ?? ''));
         $title = sanitize_text_field(wp_unslash($_POST['title'] ?? $subject));
         $html = wp_unslash($_POST['html'] ?? '');
-        $list_id = absint($_POST['list_id'] ?? 0);
-        if ($list_id && !isset($this->configured_lists(false)[$list_id])) $list_id = 0;
+        $list_id = $this->requested_audience();
+        if (is_wp_error($list_id)) $this->redirect_admin('wp-newslatter-campaigns-campaigns', '', $list_id->get_error_message());
         if (!$id || !$subject || trim($html) === '') $this->redirect_admin('wp-newslatter-campaigns-campaigns', '', 'Subject and HTML are required.');
-        $wpdb->update($this->table('campaigns'), array('title'=>$title,'subject'=>$subject,'html'=>$html,'list_id'=>$list_id ? (string)$list_id : '','updated'=>current_time('mysql')), array('id'=>$id));
+        $wpdb->update($this->table('campaigns'), array('title'=>$title,'subject'=>$subject,'html'=>$html,'list_id'=>(string)$list_id,'updated'=>current_time('mysql')), array('id'=>$id));
         $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, 'Campaign saved.');
     }
 
@@ -2725,9 +2868,9 @@ final class WP_Newslatter_Campaigns_Plugin {
         $sub = (object)array('id'=>0,'email'=>$email,'first_name'=>'Client','last_name'=>'Tester','token'=>'');
         $html = $this->prepare_test_email_html($campaign, $sub, 'Proof email');
         $ok = $this->send_html_mail($email, '[TEST] ' . $campaign->subject, $html);
-        $this->record_test_log($email, $ok ? 'accepted' : 'failed', $ok ? 'WordPress accepted the proof email for the active mail queue.' : 'wp_mail reported failure. Check the site mail plugin logs.', $id);
+        $this->record_test_log($email, $ok ? 'accepted' : 'failed', $ok ? 'Selected transport accepted the proof email.' : 'Mail transport reported failure. Check delivery logs.', $id);
         $this->record_delivery_log(array('campaign_id'=>$id,'recipient'=>$email,'delivery_type'=>'proof','status'=>$ok?'accepted':'failed','attempt'=>1,'response'=>$ok?$this->last_mail_response:($this->last_mail_error ?: $this->last_mail_response)));
-        $success = 'Test email accepted by WordPress. Check the active site mail queue for delivery status.';
+        $success = 'Test accepted by the selected transport. Check the receiving mailbox and authentication results.';
         $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, $ok ? $success : '', $ok ? '' : 'Test email failed.');
     }
 
@@ -2885,9 +3028,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $transport = $this->mail_transport_status();
         $capture_mode = in_array((string)($transport['key'] ?? ''), array('capture-smtp','capture-api'), true);
         $source_html = (string)$campaign->html;
-        $has_unsubscribe = stripos($source_html, '{unsubscription_url}') !== false
-            || stripos($source_html, '{unsubscribe_url}') !== false
-            || stripos($source_html, 'wpnc_nl_unsubscribe') !== false;
+        $has_unsubscribe = (bool)preg_match('~href\s*=\s*(["\'])\{(?:unsubscription|unsubscribe)_url\}\1~i',$source_html);
         $footer = $has_unsubscribe ? '' : ('<div style="font-family:Arial,sans-serif;font-size:12px;line-height:1.5;color:#777;padding:14px 18px">'
             . esc_html($settings['footer_text'])
             . '<br><a href="' . esc_url($this->unsubscribe_url($subscriber)) . '">Unsubscribe</a></div>');
@@ -2902,7 +3043,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         }
 
         $html = $this->prepare_email_html($campaign->html, $subscriber, $campaign);
-        return $this->insert_before_email_end($html, $footer . $this->tracking_pixel($campaign->id, $subscriber->id));
+        return $this->insert_before_email_end($html, $footer . (!empty($settings['track_engagement']) ? $this->tracking_pixel($campaign->id, $subscriber->id) : ''));
     }
 
     private function remove_test_email_side_gutters($html) {
@@ -3302,6 +3443,16 @@ final class WP_Newslatter_Campaigns_Plugin {
         return true;
     }
 
+    private function plain_email_body($html) {
+        $html = preg_replace('~<(head|style|script)\b[^>]*>.*?</\1>~is','',(string)$html);
+        $html = preg_replace_callback('~<a\b[^>]*href\s*=\s*(["\'])(.*?)\1[^>]*>(.*?)</a>~is',function($m){
+            $label = trim(wp_strip_all_tags($m[3]));
+            return $label === '' ? '' : $label . ' (' . $m[2] . ')';
+        },$html);
+        $html = preg_replace('~</(?:p|div|tr|h[1-6]|li)>|<br\s*/?>~i',"\n",$html);
+        return trim(preg_replace('/\n{3,}/',"\n\n",html_entity_decode(wp_strip_all_tags($html),ENT_QUOTES|ENT_HTML5,'UTF-8')));
+    }
+
     private function send_via_local_smtp($to, $subject, $html, $subscriber = null) {
         if (!$this->load_wordpress_phpmailer()) {
             $this->last_mail_error = 'WordPress PHPMailer classes could not be loaded.';
@@ -3339,7 +3490,6 @@ final class WP_Newslatter_Campaigns_Plugin {
             }
             $mailer->SMTPKeepAlive = false;
             $mailer->Timeout = 30;
-            $mailer->Timelimit = 30;
             $mailer->CharSet = 'UTF-8';
             $mailer->Encoding = 'quoted-printable';
             $mailer->MessageID = $this->current_mail_message_id;
@@ -3396,13 +3546,14 @@ final class WP_Newslatter_Campaigns_Plugin {
             $mailer->SingleTo = false;
             $mailer->Subject = (string)$subject;
             $mailer->isHTML(true);
-            list($fingerprinted_html, $delivery_reference) = $this->inject_delivery_fingerprint($html, $to, $this->last_mail_delivery_id);
-            $mailer->Body = $fingerprinted_html;
-            $mailer->AltBody = wp_strip_all_tags((string)$html, true) . "\n\nDelivery reference: " . $delivery_reference;
-
-            $mailer->addCustomHeader('X-Entity-Ref-ID', $this->last_mail_delivery_id);
-            $mailer->addCustomHeader('X-WP-Delivery-Reference', $delivery_reference);
-            $mailer->addCustomHeader('X-WP-Recipient-Key', hash('sha256', strtolower((string)$to) . '|' . $this->last_mail_delivery_id));
+            $mailer->AltBody = $this->plain_email_body($html);
+            $mailer->Body = preg_replace_callback('~(<img\b[^>]*?\bsrc\s*=\s*)(["\'])(data:image/(png|jpeg|gif);base64,([A-Za-z0-9+/=\r\n]+))\2~i', function($m) use ($mailer) {
+                $data = base64_decode($m[5],true);
+                if ($data === false || strlen($data)>2000000) return $m[0];
+                $cid = 'wpnc-' . hash('sha256',$data);
+                if (!$mailer->addStringEmbeddedImage($data,$cid,'image.'.$m[4],'base64','image/'.$m[4])) return $m[0];
+                return $m[1].$m[2].'cid:'.$cid.$m[2];
+            }, (string)$html);
             foreach ($this->mail_headers($subscriber, $this->last_mail_delivery_id) as $header) {
                 if (stripos($header, 'Content-Type:') === 0) continue;
                 $parts = explode(':', $header, 2);
@@ -3683,6 +3834,16 @@ final class WP_Newslatter_Campaigns_Plugin {
         $recipient_token = substr(hash('sha256', strtolower($this->current_mail_recipient)), 0, 16);
         $this->current_mail_message_id = '<wpnc-' . $message_token . '.' . $recipient_token . '@' . $host . '>';
 
+        if (!empty($smtp_settings['smtp_enabled'])) {
+            try {
+                $preflight = $this->external_delivery_preflight();
+                if (is_wp_error($preflight)) { $this->last_mail_error = $preflight->get_error_message(); return false; }
+                return $this->send_via_local_smtp($this->current_mail_recipient,$subject,$html,$subscriber);
+            } finally {
+                $this->current_mail_message_id = '';
+                $this->current_mail_recipient = '';
+            }
+        }
         // WP Newsletter Campaigns deliberately stops at wp_mail(). GD Mail Queue or any
         // other administrator-selected WordPress mail plugin owns queueing,
         // SMTP/API transport, retries, and provider diagnostics from this point.
@@ -3703,7 +3864,7 @@ final class WP_Newslatter_Campaigns_Plugin {
                         $smtp = $mailer->getSMTPInstance();
                         if (is_object($smtp) && method_exists($smtp, 'getLastReply')) $reply = trim((string)$smtp->getLastReply());
                     }
-                    $this->last_mail_response = 'Custom SMTP accepted the message through WordPress PHPMailer.' . ($reply !== '' ? ' Server reply: ' . $reply : '');
+                    $this->last_mail_response = 'Custom SMTP accepted the message transaction.' . ($reply !== '' ? ' Server reply: ' . $reply : '');
                 } else {
                     $this->last_mail_response = 'WordPress wp_mail accepted the message. Check the active site mail/queue plugin for delivery status.';
                 }
@@ -3840,15 +4001,15 @@ final class WP_Newslatter_Campaigns_Plugin {
         $settings = $this->settings();
         $capture_mode = in_array($this->mail_transport_status()['key'], array('capture-smtp','capture-api'), true);
         $first_limit = $capture_mode ? min(100, $count) : ($count <= 25 ? $count : min($count, max(1, absint($settings['send_batch_size']))));
-        $processed = $this->process_live_run_immediately($id, $run_id, $first_limit);
+        $processed = !empty($settings['smtp_enabled']) ? 0 : $this->process_live_run_immediately($id, $run_id, $first_limit);
 
         $counts = $this->live_run_status_counts($id, $run_id);
         $remaining = $counts['pending'] + $counts['retry'] + $counts['processing'];
         if ($remaining) {
-            $this->schedule_live_burst($id, $run_id, time() + max(1, min(2, absint($this->settings()['send_batch_interval']))));
+            $this->schedule_live_burst($id, $run_id, time() + max(2, absint($this->settings()['send_batch_interval'])));
             if (function_exists('spawn_cron')) spawn_cron();
         }
-        $notice = 'Live send run: ' . absint($counts['sent']) . ' of ' . absint($count) . ' accepted by WordPress; check the active site mail queue for final delivery status';
+        $notice = 'Live send run: ' . absint($counts['sent']) . ' of ' . absint($count) . ' accepted by the selected transport; check the receiving mailbox or provider logs for final delivery status';
         if ($counts['error']) $notice .= ', ' . absint($counts['error']) . ' failed';
         $notice .= $remaining ? ', ' . absint($remaining) . ' waiting/retrying.' : '. All active recipients were processed.';
         $error_notice = $counts['error']
@@ -3868,14 +4029,14 @@ final class WP_Newslatter_Campaigns_Plugin {
 
         $before = $this->live_run_status_counts($id, $run_id);
         $waiting_before = $before['pending'] + $before['retry'] + $before['processing'];
-        $processed = $waiting_before <= 25
+        $processed = !empty($this->settings()['smtp_enabled']) ? 0 : ($waiting_before <= 25
             ? $this->process_live_run_immediately($id, $run_id, max(1, $waiting_before))
-            : $this->process_live_burst($id, $run_id);
+            : $this->process_live_burst($id, $run_id));
 
         $counts = $this->live_run_status_counts($id, $run_id);
         $remaining = $counts['pending'] + $counts['retry'] + $counts['processing'];
         if ($remaining) {
-            $this->schedule_live_burst($id, $run_id, time() + max(1, min(2, absint($this->settings()['send_batch_interval']))));
+            $this->schedule_live_burst($id, $run_id, time() + max(2, absint($this->settings()['send_batch_interval'])));
             if (function_exists('spawn_cron')) spawn_cron();
         }
         $notice = 'Queue resumed: ' . absint($processed) . ' recipient(s) attempted now; ' . absint($counts['sent']) . ' accepted in this run';
@@ -3961,7 +4122,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $settings = $this->settings();
         $capture_mode = in_array($this->mail_transport_status()['key'], array('capture-smtp','capture-api'), true);
         $first_limit = $capture_mode ? min(100, $eligible_count) : ($eligible_count <= 25 ? $eligible_count : min($eligible_count, max(1, absint($settings['send_batch_size']))));
-        $this->process_live_run_immediately($id, $run_id, $first_limit);
+        if (empty($settings['smtp_enabled'])) $this->process_live_run_immediately($id, $run_id, $first_limit);
         $counts = $this->live_run_status_counts($id, $run_id);
         $remaining = $counts['pending'] + $counts['retry'] + $counts['processing'];
         if ($remaining) {
@@ -4089,10 +4250,9 @@ final class WP_Newslatter_Campaigns_Plugin {
             return new WP_Error('campaign_busy', 'This campaign already has an active delivery queue. Use Resume now or Send to unsent subscribers. A full new live send requires the restricted Reset to Draft action.');
         }
 
-        $list_id = absint($campaign->list_id ?? 0);
-        $audience_join = $list_id ? " INNER JOIN {$this->table('subscriber_lists')} sl ON sl.subscriber_id=s.id AND sl.list_id=" . $list_id : '';
-        $active_total = (int)$wpdb->get_var("SELECT COUNT(DISTINCT s.id) FROM {$subscribers_table} s{$audience_join} WHERE s.status='subscribed' AND s.enabled=1 AND s.is_demo=0");
-        if (!$active_total) return new WP_Error('no_recipients', 'No active subscribed recipients are available for ' . $this->list_label($list_id) . '.');
+        $audience_filter = $this->audience_filter($campaign->list_id ?? '');
+        $active_total = (int)$wpdb->get_var("SELECT COUNT(*) FROM {$subscribers_table} s WHERE s.status='subscribed' AND s.enabled=1 AND s.is_demo=0{$audience_filter}");
+        if (!$active_total) return new WP_Error('no_recipients', 'No active subscribed recipients are available for ' . $this->audience_label($campaign->list_id) . '.');
 
         $now = current_time('mysql');
         $run_id = wp_generate_uuid4();
@@ -4105,8 +4265,8 @@ final class WP_Newslatter_Campaigns_Plugin {
 
             $sql = "INSERT INTO {$sent_table} (campaign_id,subscriber_id,status,attempts,next_attempt,created,updated,sent_at,run_id,lock_token,error)
                     SELECT %d,s.id,'pending',0,NULL,%s,%s,NULL,%s,'',''
-                    FROM {$subscribers_table} s{$audience_join}
-                    WHERE s.status='subscribed' AND s.enabled=1 AND s.is_demo=0
+                    FROM {$subscribers_table} s
+                    WHERE s.status='subscribed' AND s.enabled=1 AND s.is_demo=0{$audience_filter}
                     ORDER BY s.id ASC";
             $inserted = $wpdb->query($wpdb->prepare($sql, $campaign_id, $now, $now, $run_id));
             if ($inserted === false) throw new RuntimeException('Could not create the live recipient queue.');
@@ -4473,7 +4633,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             $this->record_delivery_log(array('campaign_id'=>$campaign_id,'subscriber_id'=>$subscriber->id,'run_id'=>$run_id,'recipient'=>$subscriber->email,'delivery_type'=>'live','status'=>'accepted','attempt'=>$attempt,'response'=>$this->last_mail_response));
         } else {
             $error = $this->last_mail_error ?: 'WordPress wp_mail reported failure.';
-            if ($attempt < $max_attempts) {
+            if ($attempt < $max_attempts && !(!empty($settings['smtp_enabled']) && preg_match('/^5[0-9]{2}[ -]/',trim($this->last_mail_response)))) {
                 $retry_delay = max(60, absint($settings['send_retry_delay'])) * max(1, $attempt);
                 $next_timestamp = time() + $retry_delay;
                 $next = wp_date('Y-m-d H:i:s', $next_timestamp, wp_timezone());
@@ -4561,9 +4721,13 @@ final class WP_Newslatter_Campaigns_Plugin {
 
             $max_attempts = 1 + max(0, min(10, absint($settings['send_max_retries'])));
             $wpdb->query($wpdb->prepare("UPDATE {$this->table('sent')} SET status='error',updated=%s,error=IF(error IS NULL OR error='', 'Maximum delivery attempts reached.', error) WHERE campaign_id=%d AND status IN ('pending','retry') AND attempts>=%d", $now, $campaign_id, $max_attempts));
-            $items = $wpdb->get_results($wpdb->prepare("SELECT q.*,s.email,s.first_name,s.last_name,s.token FROM {$this->table('sent')} q INNER JOIN {$this->table('subscribers')} s ON s.id=q.subscriber_id WHERE q.campaign_id=%d AND q.status IN ('pending','retry') AND q.attempts<%d AND (q.next_attempt IS NULL OR q.next_attempt<=%s) ORDER BY q.id ASC LIMIT %d", $campaign_id, $max_attempts, $now, $batch_size));
+            $items = $wpdb->get_results($wpdb->prepare("SELECT q.*,s.email,s.first_name,s.last_name,s.token,s.status AS subscriber_status,s.enabled,s.is_demo FROM {$this->table('sent')} q INNER JOIN {$this->table('subscribers')} s ON s.id=q.subscriber_id WHERE q.campaign_id=%d AND q.status IN ('pending','retry') AND q.attempts<%d AND (q.next_attempt IS NULL OR q.next_attempt<=%s) ORDER BY q.id ASC LIMIT %d", $campaign_id, $max_attempts, $now, $batch_size));
 
             foreach ((array)$items as $item) {
+                if ($item->subscriber_status !== 'subscribed' || (int)$item->enabled !== 1 || (int)$item->is_demo !== 0) {
+                    $wpdb->update($this->table('sent'),array('status'=>'skipped','next_attempt'=>null,'error'=>'Subscriber no longer eligible','updated'=>current_time('mysql')),array('id'=>$item->id));
+                    continue;
+                }
                 $lock_token = wp_generate_uuid4();
                 $claimed = $wpdb->query($wpdb->prepare("UPDATE {$this->table('sent')} SET status='processing',attempts=attempts+1,lock_token=%s,updated=%s WHERE id=%d AND status IN ('pending','retry')", $lock_token, $now, $item->id));
                 if (!$claimed) continue;
@@ -4578,7 +4742,7 @@ final class WP_Newslatter_Campaigns_Plugin {
                     $this->record_delivery_log(array('campaign_id'=>$campaign_id,'subscriber_id'=>$subscriber->id,'run_id'=>$item->run_id,'recipient'=>$subscriber->email,'delivery_type'=>'live','status'=>'accepted','attempt'=>$attempt,'response'=>$this->last_mail_response));
                 } else {
                     $error = $this->last_mail_error ?: 'WordPress wp_mail reported failure.';
-                    if ($attempt < $max_attempts) {
+                    if ($attempt < $max_attempts && !(!empty($settings['smtp_enabled']) && preg_match('/^5[0-9]{2}[ -]/',trim($this->last_mail_response)))) {
                         $retry_delay = max(60, absint($settings['send_retry_delay'])) * max(1, $attempt);
                         $next = wp_date('Y-m-d H:i:s', time() + $retry_delay, wp_timezone());
                         $wpdb->update($this->table('sent'), array('status'=>'retry','next_attempt'=>$next,'updated'=>current_time('mysql'),'lock_token'=>'','error'=>$error), array('campaign_id'=>$campaign_id,'subscriber_id'=>$subscriber->id));
@@ -4622,7 +4786,7 @@ final class WP_Newslatter_Campaigns_Plugin {
 
     public function prepare_email_html($html, $sub, $campaign) {
         $html = $this->personalize((string)$html, $sub, $campaign);
-        $html = $this->wrap_links_for_tracking($html, (int)$campaign->id, (int)$sub->id);
+        if (!empty($this->settings()['track_engagement'])) $html = $this->wrap_links_for_tracking($html, (int)$campaign->id, (int)$sub->id);
         return $html;
     }
 
@@ -4630,7 +4794,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $unsubscribe = $this->unsubscribe_url($sub);
         return str_replace(
             array('{name}','{first_name}','{surname}','{last_name}','{email_subject}','{email}','{unsubscription_url}','{unsubscribe_url}'),
-            array($sub->first_name, $sub->first_name, $sub->last_name, $sub->last_name, $campaign->subject, $sub->email, $unsubscribe, $unsubscribe),
+            array(esc_html($sub->first_name ?? ''), esc_html($sub->first_name ?? ''), esc_html($sub->last_name ?? ''), esc_html($sub->last_name ?? ''), esc_html($campaign->subject ?? ''), esc_html($sub->email ?? ''), esc_url($unsubscribe), esc_url($unsubscribe)),
             (string)$html
         );
     }
@@ -4638,7 +4802,7 @@ final class WP_Newslatter_Campaigns_Plugin {
     private function wrap_links_for_tracking($html, $campaign_id, $subscriber_id) {
         return preg_replace_callback('/href=(["\'])(.*?)\1/i', function($m) use ($campaign_id, $subscriber_id) {
             $url = html_entity_decode($m[2], ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            if ($url === '' || preg_match('/^(mailto:|tel:|#|data:)/i', $url)) return $m[0];
+            if ($url === '' || strpos($url,'wpnc_nl_unsubscribe') !== false || preg_match('/^(mailto:|tel:|#|data:)/i', $url)) return $m[0];
             $s = $this->settings();
             $tracked_url = add_query_arg(array('utm_source'=>$s['ga_utm_source'],'utm_medium'=>$s['ga_utm_medium'],'utm_campaign'=>$s['ga_utm_campaign']), $url);
             $redirect = add_query_arg(array('wpnc_nl_click'=>1,'c'=>$campaign_id,'s'=>$subscriber_id,'u'=>rawurlencode($tracked_url)), home_url('/'));
@@ -4802,28 +4966,32 @@ final class WP_Newslatter_Campaigns_Plugin {
     }
 
     private function unsubscribe_url($sub) {
-        $id = is_object($sub) ? (int)$sub->id : (int)($sub['id'] ?? 0);
-        $token = is_object($sub) ? (string)$sub->token : (string)($sub['token'] ?? '');
-        return add_query_arg(array('wpnc_nl_unsubscribe'=>1,'s'=>$id,'t'=>$token), home_url('/'));
+        $id = is_object($sub) ? (int)($sub->id ?? 0) : (int)($sub['id'] ?? 0);
+        $token = is_object($sub) ? (string)($sub->token ?? '') : (string)($sub['token'] ?? '');
+        if (!$id || !$token) return '#';
+        return add_query_arg(array('wpnc_nl_unsubscribe'=>1,'s'=>$id,'t'=>$token), home_url('/', 'https'));
     }
 
     public function maybe_unsubscribe() {
-        if (!isset($_GET['wpnc_nl_unsubscribe']) && !isset($_POST['wpnc_nl_unsubscribe'])) return;
+        if (!isset($_GET['wpnc_nl_unsubscribe'])) return;
         global $wpdb;
-        $id = absint($_REQUEST['s'] ?? 0);
-        $token = sanitize_text_field(wp_unslash($_REQUEST['t'] ?? ''));
-        if ($id && $token) {
-            $subscriber = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table('subscribers')} WHERE id=%d AND token=%s", $id, $token));
-            if ($subscriber) $wpdb->update($this->table('subscribers'), array('status'=>'unsubscribed','enabled'=>0,'updated'=>current_time('mysql')), array('id'=>$id));
-        }
+        nocache_headers();
+        header('Referrer-Policy: no-referrer');
+        $id = absint($_GET['s'] ?? 0);
+        $token = sanitize_text_field(wp_unslash($_GET['t'] ?? ''));
+        $subscriber = $id && $token ? $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table('subscribers')} WHERE id=%d AND token=%s",$id,$token)) : null;
+        if (!$subscriber || !hash_equals((string)$subscriber->token,$token)) wp_die('Invalid unsubscribe link.','Invalid link',array('response'=>400));
+        $lv = strtolower((string)$subscriber->language) === 'lv';
+        $title = $lv ? 'Atteikties no jaunumiem' : 'Unsubscribe';
         if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST') {
-            status_header(200);
-            nocache_headers();
-            header('Content-Type: text/plain; charset=UTF-8');
-            echo 'Unsubscribed';
-            exit;
+            if (($_POST['List-Unsubscribe'] ?? '') !== 'One-Click' && empty($_POST['confirm_unsubscribe'])) wp_die('Invalid request.','Invalid request',array('response'=>400));
+            $ok = $wpdb->update($this->table('subscribers'),array('status'=>'unsubscribed','enabled'=>0,'updated'=>current_time('mysql')),array('id'=>$id));
+            if ($ok === false) wp_die('Unable to save unsubscribe. Please contact the sender.','Error',array('response'=>500));
+            status_header(200); header('Content-Type: text/plain; charset=UTF-8');
+            echo $lv ? 'Jūs esat atteicies no jaunumiem.' : 'Unsubscribed from future newsletters.'; exit;
         }
-        wp_die('<h1>Unsubscribed</h1><p>You have been unsubscribed from future newsletters.</p>', 'Unsubscribed', array('response'=>200));
+        // GET links may be followed by security scanners. Only a POST changes state.
+        wp_die('<h1>'.esc_html($title).'</h1><form method="post" action="'.esc_url($this->unsubscribe_url($subscriber)).'"><p>'.esc_html($lv ? 'Apstipriniet, lai vairs nesaņemtu jaunumus.' : 'Confirm to stop receiving future newsletters.').'</p><button type="submit" name="confirm_unsubscribe" value="1">'.esc_html($title).'</button></form>',$title,array('response'=>200));
     }
 
     private function run_due_automations() {
