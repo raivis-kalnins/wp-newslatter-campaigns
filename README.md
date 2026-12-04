@@ -474,3 +474,8 @@ An accepted status means the configured mail transport accepted the message. It 
 - Unsubscribe requests stop mail immediately. Admin approval deletes the subscriber and memberships, retaining an email hash to suppress accidental re-import and sends. Delivery history is not erased by approval.
 - Lists: add new named groups without a fixed regional list; existing IDs stay stable. New groups are private by default. Choose the group when importing a CSV. The legacy forty list slots remain supported.
 - Before production, test on staging: editor/save/preview, logo/photo/QR rendering, exact proof layout, custom SMTP MIME and WordPress mail delivery, opt-out/approval/re-import, and adding/targeting a new group.
+
+## Version 2.3.1 — working proof unsubscribe links
+
+- Single proof and demo-delivery emails now contain a temporary, HTTPS unsubscribe test link (seven-day expiry). Confirming the test logs the result in Latest test status and Unsubscribe requests without altering subscriber or suppression records. A new proof is required for older emails containing `#`.
+- Actual demo-subscriber and live mail retain real subscriber-token unsubscribe URLs. Demo subscriber sends now include the real List-Unsubscribe headers; a real opt-out remains immediate and admin approval removes the record.

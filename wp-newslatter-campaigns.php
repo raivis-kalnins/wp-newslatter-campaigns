@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Newsletter Campaigns
  * Description: WordPress newsletter campaign system with subscribers, lists, email builder, campaign uploads, delivery logs, and optional SMTP transport.
- * Version: 2.3.0
+ * Version: 2.3.1
  * Author: WP Workspace
  * Text Domain: wp-newslatter-campaigns
  * License: GPL-2.0-or-later
@@ -11,7 +11,7 @@
 defined('ABSPATH') || exit;
 
 final class WP_Newslatter_Campaigns_Plugin {
-    const VERSION = '2.3.0';
+    const VERSION = '2.3.1';
     const OPTION = 'wp_newslatter_campaigns_settings';
     const MIGRATION_OPTION = 'wp_newslatter_campaigns_migration_state';
     const UPLOAD_LAST_OPTION = 'wp_newslatter_campaigns_last_upload';
@@ -1283,7 +1283,7 @@ final class WP_Newslatter_Campaigns_Plugin {
 
                 echo '<label class="wpnc-label">HTML source</label><textarea name="html" rows="24" class="large-text code wpnc-source">' . esc_textarea($this->repair_image_prefixes($row->html)) . '</textarea>';
                 echo '<p><button class="button button-primary button-hero">Save campaign</button></p></form></div>';
-                echo '<div class="wpnc-card"><h2>Preview and testing</h2><p class="description">Preview with test placeholders. Send a single proof email before sending to subscribers.</p>';
+                echo '<div class="wpnc-card"><h2>Preview and testing</h2><p class="description">Preview with test placeholders. Send a single proof email before sending to subscribers. The proof unsubscribe link opens a safe test confirmation (valid for seven days); it does not change subscriber records. Results appear in Latest test status and Unsubscribe requests.</p>';
                 echo '<div class="wpnc-preview wpnc-preview-editor"><iframe sandbox="" title="Campaign preview" width="100%" srcdoc="' . esc_attr($this->personalize($row->html, (object)array('first_name'=>'Client','last_name'=>'Tester','email'=>'client@example.com'), $row)) . '"></iframe></div>';
                 echo '<form class="wpnc-test-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
                 wp_nonce_field('wp_newslatter_campaigns_test_campaign_' . $edit_id);
@@ -2988,9 +2988,11 @@ final class WP_Newslatter_Campaigns_Plugin {
         $email = sanitize_email(wp_unslash($_POST['test_email'] ?? ''));
         $campaign = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table('campaigns')} WHERE id=%d", $id));
         if (!$campaign || !$email || !is_email($email)) $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, '', 'Valid campaign and test email are required.');
-        $sub = (object)array('id'=>0,'email'=>$email,'first_name'=>'Client','last_name'=>'Tester','token'=>'');
+        $sub = $this->proof_subscriber($email,$campaign);
+        if (is_wp_error($sub)) $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, '', $sub->get_error_message());
         $html = $this->prepare_test_email_html($campaign, $sub, 'Proof email');
         $ok = $this->send_html_mail($email, '[TEST] ' . $campaign->subject, $html);
+        if (!$ok) delete_transient($this->proof_unsubscribe_key($sub->proof_token));
         $this->record_test_log($email, $ok ? 'accepted' : 'failed', $ok ? 'Selected transport accepted the proof email.' : 'Mail transport reported failure. Check delivery logs.', $id);
         $this->record_delivery_log(array('campaign_id'=>$id,'recipient'=>$email,'delivery_type'=>'proof','status'=>$ok?'accepted':'failed','attempt'=>1,'response'=>$ok?$this->last_mail_response:($this->last_mail_error ?: $this->last_mail_response)));
         $success = 'Test accepted by the selected transport. Check the receiving mailbox and authentication results.';
@@ -3006,8 +3008,11 @@ final class WP_Newslatter_Campaigns_Plugin {
         $email = sanitize_email(wp_unslash($_POST['demo_email'] ?? ''));
         $campaign = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table('campaigns')} WHERE id=%d", $id));
         if (!$campaign || !$email || !is_email($email)) $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, '', 'Valid campaign and demo email are required.');
-        $html = $this->business_demo_wrapper($campaign);
+        $sub = $this->proof_subscriber($email,$campaign);
+        if (is_wp_error($sub)) $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, '', $sub->get_error_message());
+        $html = $this->prepare_test_email_html($campaign,$sub,'Demo delivery check');
         $ok = $this->send_html_mail($email, '[DEMO] ' . $campaign->subject, $html);
+        if (!$ok) delete_transient($this->proof_unsubscribe_key($sub->proof_token));
         $this->record_test_log($email, $ok ? 'demo accepted' : 'demo failed', $ok ? 'Demo email accepted by the WordPress mail system.' : 'Demo send failed. Review the active site mail plugin logs.', $id);
         $this->record_delivery_log(array('campaign_id'=>$id,'recipient'=>$email,'delivery_type'=>'demo','status'=>$ok?'accepted':'failed','attempt'=>1,'response'=>$ok?$this->last_mail_response:($this->last_mail_error ?: $this->last_mail_response)));
         $success = 'Demo email accepted by WordPress. Check the active site mail queue for delivery status.';
@@ -3052,7 +3057,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             $attempted++;
             $this->record_delivery_log(array('campaign_id'=>$id,'subscriber_id'=>$subscriber->id,'run_id'=>$run_id,'recipient'=>$subscriber->email,'delivery_type'=>'demo','status'=>'processing','attempt'=>1,'delivery_id'=>'','message_id'=>'','response'=>'Starting individual demo send.'));
             $html = $this->prepare_test_email_html($campaign, $subscriber, 'Demo subscriber campaign');
-            $ok = $this->send_html_mail($subscriber->email, '[DEMO] ' . $campaign->subject, $html);
+            $ok = $this->send_html_mail($subscriber->email, '[DEMO] ' . $campaign->subject, $html, $subscriber);
             if ($ok) {
                 $accepted++;
                 $status = 'demo accepted';
@@ -3117,7 +3122,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         }
 
         $html = $this->prepare_test_email_html($campaign, $subscriber, 'Demo subscriber campaign');
-        $ok = $this->send_html_mail($subscriber->email, '[DEMO] ' . $campaign->subject, $html);
+        $ok = $this->send_html_mail($subscriber->email, '[DEMO] ' . $campaign->subject, $html, $subscriber);
         $this->record_test_log(
             $subscriber->email,
             $ok ? 'demo accepted' : 'demo failed',
@@ -5125,6 +5130,11 @@ final class WP_Newslatter_Campaigns_Plugin {
         if ($page > 1) echo '<a class="button" href="' . esc_url(add_query_arg('paged',$page-1,admin_url('admin.php?page=wpnc-unsubscribe-requests'))) . '">Previous</a> ';
         if ($page*50 < $count) echo '<a class="button" href="' . esc_url(add_query_arg('paged',$page+1,admin_url('admin.php?page=wpnc-unsubscribe-requests'))) . '">Next</a>';
         echo '</p></div>';
+        $tests = array_filter((array)get_option('wp_newslatter_campaigns_test_logs',array()),static function($log) { return ($log['status'] ?? '') === 'unsubscribe test passed'; });
+        echo '<div class="wpnc-card"><h2>Proof unsubscribe tests</h2><p>These are simulations only. No real subscriber or suppression records were changed.</p><table class="widefat striped"><thead><tr><th>Test recipient</th><th>Campaign ID</th><th>Confirmed</th></tr></thead><tbody>';
+        foreach (array_slice(array_reverse($tests),0,20) as $log) echo '<tr><td>'.esc_html($log['email'] ?? '').'</td><td>'.absint($log['campaign_id'] ?? 0).'</td><td>'.esc_html($log['time'] ?? '').'</td></tr>';
+        if (!$tests) echo '<tr><td colspan="3">No confirmed proof tests yet.</td></tr>';
+        echo '</tbody></table></div>';
         $this->admin_wrap_end();
     }
 
@@ -5142,9 +5152,47 @@ final class WP_Newslatter_Campaigns_Plugin {
         $this->redirect_admin('wpnc-unsubscribe-requests','Subscriber removed. Future imports and sends remain suppressed.');
     }
 
+    private function proof_unsubscribe_key($token) {
+        return 'wpnc_proof_optout_' . hash('sha256',(string)$token);
+    }
+
+    private function proof_subscriber($email,$campaign) {
+        $token = wp_generate_password(48,false,false);
+        $lv = (bool)preg_match('~<html\b[^>]*\blang=["\']lv(?:-[^"\']+)?["\']~i',(string)$campaign->html);
+        $proof = array('email'=>$email,'campaign_id'=>(int)$campaign->id,'language'=>$lv?'lv':'en');
+        if (!set_transient($this->proof_unsubscribe_key($token),$proof,7 * DAY_IN_SECONDS)) return new WP_Error('proof_unsubscribe','Could not create a test unsubscribe link. Please try again.');
+        return (object)array('id'=>0,'email'=>$email,'first_name'=>'Client','last_name'=>'Tester','token'=>'','proof_token'=>$token);
+    }
+
+    private function proof_unsubscribe_url($token) {
+        return add_query_arg(array('wpnc_nl_unsubscribe'=>1,'proof'=>$token),home_url('/','https'));
+    }
+
+    private function handle_proof_unsubscribe() {
+        $raw = $_GET['proof'] ?? '';
+        $token = is_string($raw) ? wp_unslash($raw) : '';
+        if (!preg_match('/\A[A-Za-z0-9]{48}\z/',$token)) wp_die('Invalid test unsubscribe link.','Invalid link',array('response'=>400));
+        $key = $this->proof_unsubscribe_key($token);
+        $proof = get_transient($key);
+        if (!is_array($proof) || empty($proof['email']) || empty($proof['campaign_id'])) wp_die('This test link has expired or has already been confirmed. Send a new proof email.','Test unsubscribe',array('response'=>410));
+        $lv = ($proof['language'] ?? '') === 'lv';
+        $title = $lv ? 'Atteikšanās pārbaude' : 'Test unsubscribe';
+        $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+        if ($method === 'POST') {
+            if (($_POST['confirm_unsubscribe'] ?? '') !== '1') wp_die('Invalid test request.','Invalid request',array('response'=>400));
+            // Consume the temporary proof token. Never modify the real subscriber or suppression tables.
+            if (!delete_transient($key)) wp_die('This test link has already been confirmed or expired.',$title,array('response'=>410));
+            $this->record_test_log($proof['email'],'unsubscribe test passed','Test unsubscribe confirmed. No subscriber or suppression records changed.',(int)$proof['campaign_id']);
+            wp_die(esc_html($lv ? 'Pārbaude veiksmīga. Neviens abonents netika atslēgts vai dzēsts.' : 'Unsubscribe test successful. No real subscriber was unsubscribed or deleted. The result is recorded in the campaign test log.'),$title,array('response'=>200));
+        }
+        if ($method !== 'GET' && $method !== 'HEAD') wp_die('Method not allowed.',$title,array('response'=>405));
+        wp_die('<h1>'.esc_html($title).'</h1><p>'.esc_html($lv ? 'Šī ir tikai pārbaude. Abonentu dati netiks mainīti.' : 'This is a proof email. Confirm below to test the unsubscribe workflow without changing any real subscriber.').'</p><form method="post" action="'.esc_url($this->proof_unsubscribe_url($token)).'"><button type="submit" name="confirm_unsubscribe" value="1">'.esc_html($lv?'Apstiprināt pārbaudi':'Confirm test unsubscribe').'</button></form>',$title,array('response'=>200));
+    }
+
     private function unsubscribe_url($sub) {
         $id = is_object($sub) ? (int)($sub->id ?? 0) : (int)($sub['id'] ?? 0);
         $token = is_object($sub) ? (string)($sub->token ?? '') : (string)($sub['token'] ?? '');
+        if (!$id && is_object($sub) && !empty($sub->proof_token)) return $this->proof_unsubscribe_url($sub->proof_token);
         if (!$id || !$token) return '#';
         return add_query_arg(array('wpnc_nl_unsubscribe'=>1,'s'=>$id,'t'=>$token), home_url('/', 'https'));
     }
@@ -5154,6 +5202,8 @@ final class WP_Newslatter_Campaigns_Plugin {
         global $wpdb;
         nocache_headers();
         header('Referrer-Policy: no-referrer');
+        header('X-Robots-Tag: noindex, nofollow');
+        if (isset($_GET['proof'])) { $this->handle_proof_unsubscribe(); return; }
         $id = absint($_GET['s'] ?? 0);
         $token = sanitize_text_field(wp_unslash($_GET['t'] ?? ''));
         $subscriber = $id && $token ? $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table('subscribers')} WHERE id=%d AND token=%s",$id,$token)) : null;
