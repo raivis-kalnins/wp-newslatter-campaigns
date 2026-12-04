@@ -485,3 +485,9 @@ An accepted status means the configured mail transport accepted the message. It 
 - Campaign editor includes a 393px mobile preview. Responsive email layout remains controlled by the supplied HTML.
 - HTML uploads can use the document title as the subject when the subject field is blank. Existing campaign subjects remain unchanged.
 - Optional WordPress-mail From override uses the configured newsletter sender identity only for this plugin's messages. It is off by default and another mail plugin may override it. Use a provider-authorised email address. Custom SMTP behaviour is unchanged.
+
+## Version 2.3.3 — SMTP validation and timeout handling
+
+- Validates host, port, encryption and saved authentication credentials before sending; 465 requires implicit SSL/SMTPS and 587 requires STARTTLS. Invalid custom settings are rejected before saving.
+- Reduces PHPMailer connection/read and command timeouts to eight seconds per operation, not an overall request deadline. Last SMTP result and failure details are visible in transport status and test notices.
+- No automatic fallback to a second mail transport: explicitly disable custom SMTP to use WordPress mail. Check the provider logs before retrying a message with an uncertain delivery result.

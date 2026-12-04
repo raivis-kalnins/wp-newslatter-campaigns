@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Newsletter Campaigns
  * Description: WordPress newsletter campaign system with subscribers, lists, email builder, campaign uploads, delivery logs, and optional SMTP transport.
- * Version: 2.3.2
+ * Version: 2.3.3
  * Author: WP Workspace
  * Text Domain: wp-newslatter-campaigns
  * License: GPL-2.0-or-later
@@ -11,7 +11,7 @@
 defined('ABSPATH') || exit;
 
 final class WP_Newslatter_Campaigns_Plugin {
-    const VERSION = '2.3.2';
+    const VERSION = '2.3.3';
     const OPTION = 'wp_newslatter_campaigns_settings';
     const MIGRATION_OPTION = 'wp_newslatter_campaigns_migration_state';
     const UPLOAD_LAST_OPTION = 'wp_newslatter_campaigns_last_upload';
@@ -447,10 +447,11 @@ final class WP_Newslatter_Campaigns_Plugin {
         return '';
     }
 
-    private function save_smtp_diagnostic($capture, $reason, $reply = '') {
+    private function save_smtp_diagnostic($capture, $reason, $reply = '', $result = 'accepted') {
         $settings = $this->settings();
         update_option(self::SMTP_DIAGNOSTIC_OPTION, array(
             'capture' => $capture ? 1 : 0,
+            'result' => $result,
             'reason' => sanitize_text_field((string)$reason),
             'reply' => sanitize_text_field((string)$reply),
             'host' => sanitize_text_field((string)$settings['smtp_host']),
@@ -537,13 +538,22 @@ final class WP_Newslatter_Campaigns_Plugin {
         return $detail;
     }
 
+    private function smtp_configuration_error($s) {
+        $host = trim((string)$s['smtp_host']);
+        $port = absint($s['smtp_port']);
+        $secure = (string)$s['smtp_secure'];
+        if ($host === '' || !preg_match('/^(?:[a-z0-9][a-z0-9.-]*|\[[0-9a-f:]+\])$/i', $host)) return new WP_Error('wpnc_smtp_host','Enter one SMTP hostname without a URL, port or protocol prefix.');
+        if ($port < 1 || $port > 65535) return new WP_Error('wpnc_smtp_port','SMTP port must be between 1 and 65535.');
+        if ($port === 465 && $secure !== 'ssl') return new WP_Error('wpnc_smtp_tls','Port 465 requires SSL / SMTPS (implicit TLS). Change encryption and save before sending.');
+        if ($port === 587 && $secure !== 'tls') return new WP_Error('wpnc_smtp_tls','Port 587 requires TLS / STARTTLS. Change encryption and save before sending.');
+        if (!empty($s['smtp_username']) && ($secure === 'none' || empty($s['smtp_password']))) return new WP_Error('wpnc_smtp_auth','Authenticated SMTP requires encryption and a saved mailbox password.');
+        return true;
+    }
+
     private function external_delivery_preflight() {
         $s = $this->settings();
         if (!empty($s['smtp_enabled'])) {
-            if (trim((string)$s['smtp_host']) === '') return new WP_Error('wpnc_smtp_host', 'Custom SMTP is enabled but the SMTP host is empty.');
-            if (!empty($s['smtp_username']) && $s['smtp_secure'] === 'none') return new WP_Error('wpnc_smtp_tls','Authenticated custom SMTP requires TLS or SSL.');
-            $port = absint($s['smtp_port']);
-            if ($port < 1 || $port > 65535) return new WP_Error('wpnc_smtp_port', 'Custom SMTP is enabled but the SMTP port is invalid.');
+            return $this->smtp_configuration_error($s);
         }
         return true;
     }
@@ -552,12 +562,15 @@ final class WP_Newslatter_Campaigns_Plugin {
         $s = $this->settings();
         if (!empty($s['smtp_enabled'])) {
             $host = trim((string)$s['smtp_host']);
-            if ($host === '') return array('ready'=>false,'key'=>'custom-smtp','label'=>'Custom SMTP enabled - host required');
-            return array(
-                'ready' => true,
-                'key' => 'custom-smtp',
-                'label' => 'WP Newsletter custom SMTP - ' . $host . ':' . absint($s['smtp_port']),
-            );
+            $check = $this->smtp_configuration_error($s);
+            if (is_wp_error($check)) return array('ready'=>false,'key'=>'custom-smtp','label'=>$check->get_error_message());
+            $diag = get_option(self::SMTP_DIAGNOSTIC_OPTION,array());
+            $state = is_array($diag) ? ($diag['result'] ?? '') : '';
+            $label = 'Custom SMTP - ' . $host . ':' . absint($s['smtp_port']);
+            if ($state === 'accepted') $label .= ' | Last SMTP transaction accepted';
+            elseif ($state === 'failed') $label .= ' | Last SMTP transaction failed: ' . ($diag['reason'] ?? 'See delivery log');
+            else $label .= ' | Configured, not yet tested';
+            return array('ready'=>$state === 'accepted','key'=>'custom-smtp','label'=>$label);
         }
         if ($this->is_gd_mail_queue_active()) {
             return array(
@@ -1747,7 +1760,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         echo '<tr><th>From email</th><td><input type="email" class="regular-text" name="from_email" value="' . esc_attr($s['from_email']) . '"><p class="description">Used with custom SMTP or the opt-in WordPress mail sender override below. Use an address permitted by your mail provider.</p><label><input type="checkbox" name="wp_mail_sender_override" value="1" ' . checked($s['wp_mail_sender_override'], 1, false) . '> Request this From name and email for newsletter mail through WordPress too</label><p class="description">This only changes this plugin' . "’" . 's messages. A site-wide SMTP or queue plugin may still enforce its own sender identity.</p></td></tr>';
         echo '<tr><th>SMTP host</th><td><input class="regular-text" name="smtp_host" value="' . esc_attr($s['smtp_host']) . '" placeholder="smtp.example.com"></td></tr>';
         echo '<tr><th>SMTP port</th><td><input type="number" name="smtp_port" min="1" max="65535" value="' . absint($s['smtp_port']) . '"></td></tr>';
-        echo '<tr><th>Encryption</th><td><select name="smtp_secure"><option value="none" ' . selected($s['smtp_secure'], 'none', false) . '>None</option><option value="tls" ' . selected($s['smtp_secure'], 'tls', false) . '>TLS / STARTTLS</option><option value="ssl" ' . selected($s['smtp_secure'], 'ssl', false) . '>SSL / SMTPS</option></select></td></tr>';
+        echo '<tr><th>Encryption</th><td><select name="smtp_secure"><option value="none" ' . selected($s['smtp_secure'], 'none', false) . '>None</option><option value="tls" ' . selected($s['smtp_secure'], 'tls', false) . '>TLS / STARTTLS</option><option value="ssl" ' . selected($s['smtp_secure'], 'ssl', false) . '>SSL / SMTPS</option></select><p class="description">465 = SSL / SMTPS; 587 = TLS / STARTTLS. Incorrect combinations are blocked before a connection is opened.</p></td></tr>';
         echo '<tr><th>Username</th><td><input class="regular-text" autocomplete="username" name="smtp_username" value="' . esc_attr($s['smtp_username']) . '"></td></tr>';
         echo '<tr><th>Password</th><td><input type="password" class="regular-text" autocomplete="new-password" name="smtp_password" value="" placeholder="Leave blank to keep saved password"><p class="description">The saved password is never printed back into the page.</p></td></tr>';
         echo '<tr><th>Sender alignment</th><td><label><input type="checkbox" name="smtp_force_aligned_from" value="1" ' . checked($s['smtp_force_aligned_from'], 1, false) . '> Use the SMTP login as the From address when it is itself an email address</label><p class="description">Helps prevent SPF/DMARC alignment problems. The configured From address becomes Reply-To when alignment changes it.</p></td></tr>';
@@ -1802,7 +1815,7 @@ final class WP_Newslatter_Campaigns_Plugin {
             return;
         }
         echo '<p><strong>Deliverability:</strong> Verify SPF, DKIM and DMARC with your SMTP provider. Send a proof to your own Gmail/Outlook mailbox and inspect Authentication-Results and Inbox/Junk. SMTP acceptance does not prove inbox placement. <a href="https://support.google.com/mail/answer/81126" target="_blank" rel="noopener noreferrer">Sender guidelines</a>.</p>';
-        echo '<p>Send one HTML message through the saved custom SMTP connection. The result is written to the delivery log below.</p><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="wpnc-inline">';
+        echo '<p>Send one HTML message through the saved custom SMTP connection. The result is written to the delivery log below. On failure, the plugin does not silently switch to WordPress mail; disable custom SMTP and save to select that transport explicitly. SMTP timeouts are per operation, not a guarantee of an overall request deadline.</p><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="wpnc-inline">';
         wp_nonce_field('wp_newslatter_campaigns_test_smtp');
         echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_test_smtp"><input type="email" name="test_email" class="regular-text" value="' . esc_attr(get_option('admin_email')) . '" required><button class="button button-primary">Send SMTP test</button></form></div>';
     }
@@ -1875,6 +1888,10 @@ final class WP_Newslatter_Campaigns_Plugin {
         $s['smtp_secure'] = in_array($secure, array('none','tls','ssl'), true) ? $secure : 'tls';
         $posted_smtp_password = (string)wp_unslash($_POST['smtp_password'] ?? '');
         if ($posted_smtp_password !== '') $s['smtp_password'] = $posted_smtp_password;
+        if (!empty($s['smtp_enabled'])) {
+            $check = $this->smtp_configuration_error($s);
+            if (is_wp_error($check)) $this->redirect_admin('wp-newslatter-campaigns-settings', '', $check->get_error_message() . ' Settings were not saved.');
+        }
         $s['capture_api_prefer'] = 0;
         $s['send_batch_size'] = max(1, min(100, absint($_POST['send_batch_size'] ?? 20)));
         $s['send_batch_interval'] = max(2, min(900, absint($_POST['send_batch_interval'] ?? 5)));
@@ -3002,7 +3019,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $this->record_test_log($email, $ok ? 'accepted' : 'failed', $ok ? 'Selected transport accepted the proof email.' : 'Mail transport reported failure. Check delivery logs.', $id);
         $this->record_delivery_log(array('campaign_id'=>$id,'recipient'=>$email,'delivery_type'=>'proof','status'=>$ok?'accepted':'failed','attempt'=>1,'response'=>$ok?$this->last_mail_response:($this->last_mail_error ?: $this->last_mail_response)));
         $success = 'Test accepted by the selected transport. Check the receiving mailbox and authentication results.';
-        $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, $ok ? $success : '', $ok ? '' : 'Test email failed.');
+        $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, $ok ? $success : '', $ok ? '' : ('Test email failed: ' . ($this->last_mail_error ?: 'Review delivery logs.')));
     }
 
     public function demo_campaign() {
@@ -3022,7 +3039,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $this->record_test_log($email, $ok ? 'demo accepted' : 'demo failed', $ok ? 'Demo email accepted by the WordPress mail system.' : 'Demo send failed. Review the active site mail plugin logs.', $id);
         $this->record_delivery_log(array('campaign_id'=>$id,'recipient'=>$email,'delivery_type'=>'demo','status'=>$ok?'accepted':'failed','attempt'=>1,'response'=>$ok?$this->last_mail_response:($this->last_mail_error ?: $this->last_mail_response)));
         $success = 'Demo email accepted by WordPress. Check the active site mail queue for delivery status.';
-        $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, $ok ? $success : '', $ok ? '' : 'Demo delivery failed.');
+        $this->redirect_admin('wp-newslatter-campaigns-campaigns&edit=' . $id, $ok ? $success : '', $ok ? '' : ('Demo delivery failed: ' . ($this->last_mail_error ?: 'Review delivery logs.')));
     }
 
     public function send_demo_subscribers() {
@@ -3606,7 +3623,8 @@ final class WP_Newslatter_Campaigns_Plugin {
                 $mailer->SMTPAutoTLS = false;
             }
             $mailer->SMTPKeepAlive = false;
-            $mailer->Timeout = 30;
+            $mailer->Timeout = 8;
+            $mailer->getSMTPInstance()->Timelimit = 8;
             $mailer->CharSet = 'UTF-8';
             $mailer->Encoding = 'quoted-printable';
             $mailer->MessageID = $this->current_mail_message_id;
@@ -3723,14 +3741,11 @@ final class WP_Newslatter_Campaigns_Plugin {
             // immediately after DATA is a real 2xx response. A later 221 QUIT reply
             // is never used as delivery evidence.
             if (!$sent) {
-                $this->last_mail_error = trim((string)$mailer->ErrorInfo) ?: 'PHPMailer reported a local SMTP failure.';
-                $this->last_mail_response = $data_reply !== '' ? $data_reply : (end($server_replies) ?: '');
-                return false;
+                throw new RuntimeException(trim((string)$mailer->ErrorInfo) ?: 'PHPMailer reported a local SMTP failure.');
             }
             if ($data_reply === '' || !preg_match('/^2\\d\\d(?:[ -])/', $data_reply)) {
                 $this->last_mail_response = $data_reply !== '' ? $data_reply : (end($server_replies) ?: '');
-                $this->last_mail_error = 'SMTP did not return a confirmed 2xx response after the message DATA. The message was not marked accepted.';
-                return false;
+                throw new RuntimeException('SMTP did not return a confirmed 2xx response after the message DATA. Check provider logs before resending.');
             }
 
             $capture_reason = $this->smtp_capture_reason_from_replies($server_replies);
@@ -3762,6 +3777,8 @@ final class WP_Newslatter_Campaigns_Plugin {
             }
             if ($data_reply !== '') $this->last_mail_response = $data_reply;
             elseif ($server_replies) $this->last_mail_response = (string)end($server_replies);
+            if (preg_match('/connect|timed? ?out|timeout|certificate|crypto|TLS|SSL/i', $this->last_mail_error)) $this->last_mail_error .= ' Check host, port/encryption, TLS certificate and outbound SMTP access from the web server.';
+            $this->save_smtp_diagnostic(false,$this->last_mail_error,$this->last_mail_response,'failed');
             return false;
         } finally {
             if ($mailer && method_exists($mailer, 'smtpClose')) $mailer->smtpClose();
@@ -4114,7 +4131,8 @@ final class WP_Newslatter_Campaigns_Plugin {
             try { $phpmailer->clearReplyTos(); $phpmailer->addReplyTo($identity['reply_to'], $this->mail_from_name((string)get_bloginfo('name'))); } catch (Throwable $e) {}
         }
         $phpmailer->SMTPKeepAlive = false;
-        $phpmailer->Timeout = 30;
+        $phpmailer->Timeout = 8;
+        if (method_exists($phpmailer, 'getSMTPInstance')) $phpmailer->getSMTPInstance()->Timelimit = 8;
     }
 
     public function mail_content_type($content_type) { return $content_type; }
