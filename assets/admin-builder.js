@@ -118,7 +118,7 @@
         .replace(/\{name\}|\{first_name\}/g, 'Client')
         .replace(/\{surname\}|\{last_name\}/g, 'Tester')
         .replace(/\{email\}/g, 'client@example.com')
-        .replace(/\{unsubscription_url\}|\{unsubscribe_url\}/g, '#unsubscribe');
+        .replace(/\{unsubscription_url\}|\{unsubscribe_url\}/g, '{unsubscribe_url}');
     }
 
     function previewBlock(block, accent) {
@@ -158,7 +158,38 @@
       var bg = bgField ? bgField.value : '#f0f0f1';
       var rows = blocks.map(function (b) { return previewBlock(b, accent); }).join('');
       var doc = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;background:' + esc(bg) + '}table{border-collapse:collapse}@media(max-width:600px){.shell{width:100%!important}.pad{padding-left:22px!important;padding-right:22px!important}}</style></head><body><div style="display:none">' + esc(preheader ? preheader.value : '') + '</div><table width="100%" role="presentation"><tr><td align="center" style="padding:20px 8px"><table class="shell" width="700" role="presentation" style="width:700px;max-width:700px;background:#fff"><tr><td style="padding:22px 42px;background:' + esc(accent) + ';color:#fff;font-family:Arial,sans-serif;font-weight:600">WordPress</td></tr>' + rows + '<tr><td style="padding:24px 42px;border-top:1px solid #dcdcde;font-family:Arial,sans-serif;font-size:12px;color:#646970">WordPress newsletter footer<br><a href="#unsubscribe" style="color:' + esc(accent) + '">Unsubscribe</a></td></tr></table><div style="font:12px Arial;color:#646970;padding:8px">' + esc(subject ? subject.value : '') + '</div></td></tr></table></body></html>';
-      preview.srcdoc = doc;
+      var layout = form.querySelector('[name="template_layout"]');
+      var raw = form.querySelector('[name="raw_template_html"]');
+      var mode = form.querySelector('[name="template_header"]');
+      var brand = form.querySelector('[name="brand_name"]');
+      var url = form.querySelector('[name="brand_url"]');
+      var color = form.querySelector('[name="brand_color"]');
+      var rawMode = layout && layout.value === 'raw';
+      if (rawMode) doc = raw ? raw.value : '';
+      var headerPattern = /<tr><td style="padding:22px 42px;background:[^"]*">WordPress<\/td><\/tr>/i;
+      if (mode && mode.value === 'hidden') doc = doc.replace(headerPattern, '');
+      if (mode && mode.value === 'custom') {
+        var label = esc((brand && brand.value) || (url && url.value) || 'Newsletter');
+        var href = url && /^https?:\/\//i.test(url.value) ? url.value : '';
+        if (href) label = '<a href="' + esc(href) + '" style="color:#fff;text-decoration:none">' + label + '</a>';
+        var row = '<tr><td style="padding:18px 24px;background:' + esc(color ? color.value : accent) + ';font:600 16px Arial;color:#fff">' + label + '</td></tr>';
+        if (!rawMode && headerPattern.test(doc)) doc = doc.replace(headerPattern, function(){return row;});
+        else {
+          var table = '<table role="presentation" width="100%" style="max-width:680px">' + row + '</table>';
+          doc = /<body\b[^>]*>/i.test(doc) ? doc.replace(/<body\b[^>]*>/i,function(m){return m+table;}) : table+doc;
+        }
+      }
+      doc = doc.replace(/href\s*=\s*(["'])(mailto:[^"']+)\1/gi,function(m,q,u){
+        var subject = /[?&]subject=([^&]*)/i.exec(u.replace(/&amp;/g,'&'));
+        try { if (subject && /^(unsubscribe|atteik)/i.test(decodeURIComponent(subject[1]).trim())) return 'href='+q+'{unsubscribe_url}'+q; } catch(e) {}
+        return m;
+      });
+      if (/href\s*=\s*["']\{(?:unsubscription|unsubscribe)_url\}["']/i.test(doc)) doc = doc.replace(/<tr><td style="padding:24px 42px;border-top:[^"]*">WordPress newsletter footer<br><a href="#unsubscribe"[^>]*>Unsubscribe<\/a><\/td><\/tr>/i,'');
+      if (rawMode && !/href\s*=\s*["']\{(?:unsubscription|unsubscribe)_url\}["']/i.test(doc)) {
+        var footer = '<p style="font:12px Arial;padding:14px"><a href="#unsubscribe">Unsubscribe</a></p>';
+        doc = /<\/body>/i.test(doc) ? doc.replace(/<\/body>/i,footer+'</body>') : doc+footer;
+      }
+      preview.srcdoc = doc.replace(/(src\s*=\s*["'])(image\/(?:png|jpe?g|gif|webp);base64,)/gi,'$1data:$2').replace(/\{(?:unsubscription|unsubscribe)_url\}/gi,'#unsubscribe');
     }
 
     function addBlock(type) {

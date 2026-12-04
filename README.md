@@ -465,3 +465,12 @@ An accepted status means the configured mail transport accepted the message. It 
 - Newsletter hCaptcha now opens in an accessible modal when the user submits the subscription form.
 - hCaptcha uses a visible normal widget (compact on very narrow screens) instead of an invisible auto-executed check.
 - The form is submitted only after the modal hCaptcha callback returns a token.
+
+## Version 2.3.0 — custom campaign templates
+
+- Campaign editor and builder: choose original, custom linked brand header, or hide the generated header. Original HTML mode preserves complete source rather than wrapping it in the block-builder shell. Existing one-block campaigns can restore the saved original HTML. Proof emails use the same layout as live sends.
+- Existing malformed raster data URLs are repaired; isolated SMTP uses CID inline attachments, while WordPress mail uses content-hashed raster files in `uploads/newsletter_emails/inline-assets/`. Remote image display is still controlled by the recipient's mail client. Preview frames are sandboxed.
+- Automatic footer is omitted when the design has a personalised `{unsubscribe_url}` or `{unsubscription_url}` link. Use those tokens, not a hardcoded unsubscribe address. Proofs without subscriber IDs have a non-functional placeholder.
+- Unsubscribe requests stop mail immediately. Admin approval deletes the subscriber and memberships, retaining an email hash to suppress accidental re-import and sends. Delivery history is not erased by approval.
+- Lists: add new named groups without a fixed regional list; existing IDs stay stable. New groups are private by default. Choose the group when importing a CSV. The legacy forty list slots remain supported.
+- Before production, test on staging: editor/save/preview, logo/photo/QR rendering, exact proof layout, custom SMTP MIME and WordPress mail delivery, opt-out/approval/re-import, and adding/targeting a new group.
