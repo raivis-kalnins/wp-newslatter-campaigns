@@ -479,3 +479,9 @@ An accepted status means the configured mail transport accepted the message. It 
 
 - Single proof and demo-delivery emails now contain a temporary, HTTPS unsubscribe test link (seven-day expiry). Confirming the test logs the result in Latest test status and Unsubscribe requests without altering subscriber or suppression records. A new proof is required for older emails containing `#`.
 - Actual demo-subscriber and live mail retain real subscriber-token unsubscribe URLs. Demo subscriber sends now include the real List-Unsubscribe headers; a real opt-out remains immediate and admin approval removes the record.
+
+## Version 2.3.2 — mobile preview and sender identity
+
+- Campaign editor includes a 393px mobile preview. Responsive email layout remains controlled by the supplied HTML.
+- HTML uploads can use the document title as the subject when the subject field is blank. Existing campaign subjects remain unchanged.
+- Optional WordPress-mail From override uses the configured newsletter sender identity only for this plugin's messages. It is off by default and another mail plugin may override it. Use a provider-authorised email address. Custom SMTP behaviour is unchanged.

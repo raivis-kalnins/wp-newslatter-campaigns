@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Newsletter Campaigns
  * Description: WordPress newsletter campaign system with subscribers, lists, email builder, campaign uploads, delivery logs, and optional SMTP transport.
- * Version: 2.3.1
+ * Version: 2.3.2
  * Author: WP Workspace
  * Text Domain: wp-newslatter-campaigns
  * License: GPL-2.0-or-later
@@ -11,7 +11,7 @@
 defined('ABSPATH') || exit;
 
 final class WP_Newslatter_Campaigns_Plugin {
-    const VERSION = '2.3.1';
+    const VERSION = '2.3.2';
     const OPTION = 'wp_newslatter_campaigns_settings';
     const MIGRATION_OPTION = 'wp_newslatter_campaigns_migration_state';
     const UPLOAD_LAST_OPTION = 'wp_newslatter_campaigns_last_upload';
@@ -352,6 +352,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         $defaults = array(
             'from_name' => get_bloginfo('name'),
             'from_email' => get_option('admin_email'),
+            'wp_mail_sender_override' => 0,
             'admin_email' => get_option('admin_email'),
             'double_optin' => 0,
             'privacy_checkbox' => 1,
@@ -1285,6 +1286,7 @@ final class WP_Newslatter_Campaigns_Plugin {
                 echo '<p><button class="button button-primary button-hero">Save campaign</button></p></form></div>';
                 echo '<div class="wpnc-card"><h2>Preview and testing</h2><p class="description">Preview with test placeholders. Send a single proof email before sending to subscribers. The proof unsubscribe link opens a safe test confirmation (valid for seven days); it does not change subscriber records. Results appear in Latest test status and Unsubscribe requests.</p>';
                 echo '<div class="wpnc-preview wpnc-preview-editor"><iframe sandbox="" title="Campaign preview" width="100%" srcdoc="' . esc_attr($this->personalize($row->html, (object)array('first_name'=>'Client','last_name'=>'Tester','email'=>'client@example.com'), $row)) . '"></iframe></div>';
+                echo '<details style="margin:12px 0"><summary><strong>Mobile preview (393 px)</strong></summary><div class="wpnc-preview wpnc-preview-mobile"><iframe sandbox="" title="Mobile campaign preview" width="393" style="max-width:100%" loading="lazy" srcdoc="' . esc_attr($this->personalize($row->html, (object)array('first_name'=>'Client','last_name'=>'Tester','email'=>'client@example.com'), $row)) . '"></iframe></div></details>';
                 echo '<form class="wpnc-test-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
                 wp_nonce_field('wp_newslatter_campaigns_test_campaign_' . $edit_id);
                 echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_test_campaign"><input type="hidden" name="id" value="' . absint($edit_id) . '"><label class="wpnc-label">Send proof to</label><div class="wpnc-inline"><input type="email" name="test_email" class="regular-text" placeholder="client@example.com" value="' . esc_attr(get_option('admin_email')) . '" required><button class="button button-primary">Send test</button></div></form>';
@@ -1410,7 +1412,7 @@ final class WP_Newslatter_Campaigns_Plugin {
 
         echo '<div class="wpnc-card wpnc-upload-card"><h2>Create campaign from HTML</h2><p>Use this for simple HTML files or manual source edits.</p><form method="post" enctype="multipart/form-data" action="' . esc_url(admin_url('admin-post.php')) . '">';
         wp_nonce_field('wp_newslatter_campaigns_upload_campaign');
-        echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_upload_campaign"><div class="wpnc-form-stack"><label for="wpnc_html_email_subject">Subject<input type="text" class="widefat wpnc-upload-text-input" id="wpnc_html_email_subject" name="subject" placeholder="Email subject" required></label><label>HTML file<span class="wpnc-file-input"><input type="file" name="campaign_file" accept=".html,.htm,text/html"></span></label><label>Or paste HTML<textarea name="html" rows="10" class="large-text code"></textarea></label><button class="button button-secondary">Create Campaign</button></div></form></div></div>';
+        echo '<input type="hidden" name="action" value="wp_newslatter_campaigns_upload_campaign"><div class="wpnc-form-stack"><label for="wpnc_html_email_subject">Subject<input type="text" class="widefat wpnc-upload-text-input" id="wpnc_html_email_subject" name="subject" placeholder="Leave blank to use the HTML title"></label><label>HTML file<span class="wpnc-file-input"><input type="file" name="campaign_file" accept=".html,.htm,text/html"></span></label><label>Or paste HTML<textarea name="html" rows="10" class="large-text code"></textarea></label><button class="button button-secondary">Create Campaign</button></div></form></div></div>';
 
         $this->render_campaign_builder();
 
@@ -1742,7 +1744,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         echo '<div class="notice notice-info inline"><p><strong>Custom SMTP is optional and disabled by default.</strong> When it is off, WP Newsletter Campaigns uses <code>wp_mail()</code> without changing PHPMailer, so an existing SMTP/queue plugin can keep control. Enable the section below only when this plugin should send its own newsletter mail through a specific SMTP server.</p></div>';
         echo '<details class="wpnc-smtp-panel" ' . (!empty($s['smtp_enabled']) ? 'open' : '') . '><summary>Optional custom SMTP settings</summary><div class="wpnc-smtp-panel__body"><label class="wpnc-smtp-enable"><input type="checkbox" name="smtp_enabled" value="1" ' . checked($s['smtp_enabled'], 1, false) . '> Enable custom SMTP for WP Newsletter Campaigns mail only</label><p class="description">Off is the safe/default mode. If another SMTP plugin is installed, leave this off and WordPress will use that plugin normally.</p><table class="form-table">';
         echo '<tr><th>From name</th><td><input class="regular-text" name="from_name" value="' . esc_attr($s['from_name']) . '"></td></tr>';
-        echo '<tr><th>From email</th><td><input type="email" class="regular-text" name="from_email" value="' . esc_attr($s['from_email']) . '"><p class="description">Used when custom SMTP is enabled. Use an address permitted by your SMTP provider.</p></td></tr>';
+        echo '<tr><th>From email</th><td><input type="email" class="regular-text" name="from_email" value="' . esc_attr($s['from_email']) . '"><p class="description">Used with custom SMTP or the opt-in WordPress mail sender override below. Use an address permitted by your mail provider.</p><label><input type="checkbox" name="wp_mail_sender_override" value="1" ' . checked($s['wp_mail_sender_override'], 1, false) . '> Request this From name and email for newsletter mail through WordPress too</label><p class="description">This only changes this plugin' . "’" . 's messages. A site-wide SMTP or queue plugin may still enforce its own sender identity.</p></td></tr>';
         echo '<tr><th>SMTP host</th><td><input class="regular-text" name="smtp_host" value="' . esc_attr($s['smtp_host']) . '" placeholder="smtp.example.com"></td></tr>';
         echo '<tr><th>SMTP port</th><td><input type="number" name="smtp_port" min="1" max="65535" value="' . absint($s['smtp_port']) . '"></td></tr>';
         echo '<tr><th>Encryption</th><td><select name="smtp_secure"><option value="none" ' . selected($s['smtp_secure'], 'none', false) . '>None</option><option value="tls" ' . selected($s['smtp_secure'], 'tls', false) . '>TLS / STARTTLS</option><option value="ssl" ' . selected($s['smtp_secure'], 'ssl', false) . '>SSL / SMTPS</option></select></td></tr>';
@@ -1863,6 +1865,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         foreach (array('admin_email','webhook_urls','footer_text','welcome_email_message','ga_utm_source','ga_utm_medium','ga_utm_campaign','domain_blacklist','admin_theme') as $k) $s[$k] = sanitize_textarea_field(wp_unslash($_POST[$k] ?? ''));
         foreach (array('welcome_email_subject','welcome_email_heading','from_name','smtp_host','smtp_username') as $k) $s[$k] = sanitize_text_field(wp_unslash($_POST[$k] ?? ''));
         $s['from_email'] = sanitize_email(wp_unslash($_POST['from_email'] ?? $s['from_email']));
+        $s['wp_mail_sender_override'] = !empty($_POST['wp_mail_sender_override']) ? 1 : 0;
         foreach (array('woocommerce_checkout_optin','wp_user_optin','privacy_checkbox','double_optin','welcome_email_enabled','cf7_optin','subscribe_on_comment','popup_enabled') as $k) $s[$k] = !empty($_POST[$k]) ? 1 : 0;
         $s['smtp_enabled'] = !empty($_POST['smtp_enabled']) ? 1 : 0;
         $s['track_engagement'] = !empty($_POST['track_engagement']) ? 1 : 0;
@@ -2507,6 +2510,9 @@ final class WP_Newslatter_Campaigns_Plugin {
         $subject = sanitize_text_field(wp_unslash($_POST['subject'] ?? ''));
         $html = wp_unslash($_POST['html'] ?? '');
         if (empty($html) && !empty($_FILES['campaign_file']['tmp_name'])) $html = file_get_contents($_FILES['campaign_file']['tmp_name']);
+        if ($subject === '' && is_string($html) && preg_match('~<title\b[^>]*>(.*?)</title>~is', $html, $match)) {
+            $subject = sanitize_text_field(html_entity_decode(wp_strip_all_tags($match[1]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        }
         if (!$subject || trim((string)$html) === '') $this->redirect_admin('wp-newslatter-campaigns-upload', '', 'Subject and HTML are required.');
         $wpdb->insert($this->table('campaigns'), array('title'=>$subject,'subject'=>$subject,'html'=>$html,'status'=>'draft','list_id'=>'none','type'=>'html-upload','created'=>current_time('mysql'),'updated'=>current_time('mysql')));
         $this->redirect_admin('wp-newslatter-campaigns-campaigns', 'Campaign created');
@@ -3978,7 +3984,14 @@ final class WP_Newslatter_Campaigns_Plugin {
         // SMTP/API transport, retries, and provider diagnostics from this point.
         add_filter('wp_mail', array($this, 'force_single_wp_mail_recipient'), PHP_INT_MAX);
         try {
-            $ok = wp_mail($this->current_mail_recipient, $subject, $html, $this->mail_headers($subscriber, $this->last_mail_delivery_id));
+            $headers = $this->mail_headers($subscriber, $this->last_mail_delivery_id);
+            if (!empty($smtp_settings['wp_mail_sender_override']) && is_email($smtp_settings['from_email'])) {
+                $from = sanitize_email($smtp_settings['from_email']);
+                $name = sanitize_text_field($smtp_settings['from_name']);
+                $name = str_replace(array('<','>','\r','\n'), '', $name);
+                $headers[] = 'From: ' . ($name !== '' ? $name . ' <' . $from . '>' : $from);
+            }
+            $ok = wp_mail($this->current_mail_recipient, $subject, $html, $headers);
             $this->repair_gd_mail_queue_log_relations($this->last_mail_delivery_id, $this->current_mail_recipient);
             $mailer = $GLOBALS['phpmailer'] ?? null;
             if (is_object($mailer)) {
