@@ -1,0 +1,31 @@
+name: Validate and package WordPress plugin
+on:
+  push:
+    branches:
+      - fix/gmail-smtp-2.3.4
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PHP syntax check
+        run: |
+          php --version
+          find . -name '*.php' -not -path './.git/*' -print0 | xargs -0 -r -n1 php -l
+      - name: Build installable ZIP
+        run: |
+          set -eu
+          mkdir -p /tmp/wpnc-build/wp-newslatter-campaigns
+          cp wp-newslatter-campaigns.php README.md wp-mail-queue-setup.md /tmp/wpnc-build/wp-newslatter-campaigns/
+          cp -R assets /tmp/wpnc-build/wp-newslatter-campaigns/
+          cd /tmp/wpnc-build
+          zip -qr "$GITHUB_WORKSPACE/wp-newslatter-campaigns-2.3.4.zip" wp-newslatter-campaigns
+          unzip -t "$GITHUB_WORKSPACE/wp-newslatter-campaigns-2.3.4.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wp-newslatter-campaigns-2.3.4
+          path: wp-newslatter-campaigns-2.3.4.zip
+          if-no-files-found: error

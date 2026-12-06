@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Newsletter Campaigns
  * Description: WordPress newsletter campaign system with subscribers, lists, email builder, campaign uploads, delivery logs, and optional SMTP transport.
- * Version: 2.3.3
+ * Version: 2.3.4
  * Author: WP Workspace
  * Text Domain: wp-newslatter-campaigns
  * License: GPL-2.0-or-later
@@ -11,7 +11,7 @@
 defined('ABSPATH') || exit;
 
 final class WP_Newslatter_Campaigns_Plugin {
-    const VERSION = '2.3.3';
+    const VERSION = '2.3.4';
     const OPTION = 'wp_newslatter_campaigns_settings';
     const MIGRATION_OPTION = 'wp_newslatter_campaigns_migration_state';
     const UPLOAD_LAST_OPTION = 'wp_newslatter_campaigns_last_upload';
@@ -546,6 +546,11 @@ final class WP_Newslatter_Campaigns_Plugin {
         if ($port < 1 || $port > 65535) return new WP_Error('wpnc_smtp_port','SMTP port must be between 1 and 65535.');
         if ($port === 465 && $secure !== 'ssl') return new WP_Error('wpnc_smtp_tls','Port 465 requires SSL / SMTPS (implicit TLS). Change encryption and save before sending.');
         if ($port === 587 && $secure !== 'tls') return new WP_Error('wpnc_smtp_tls','Port 587 requires TLS / STARTTLS. Change encryption and save before sending.');
+        if (strcasecmp($host, 'smtp.gmail.com') === 0) {
+            if (!in_array($port, array(465,587), true) || !in_array($secure, array('ssl','tls'), true)) return new WP_Error('wpnc_gmail_tls','Gmail requires port 587 with STARTTLS or port 465 with SMTPS.');
+            if (!is_email(trim((string)$s['smtp_username']))) return new WP_Error('wpnc_gmail_username','Gmail SMTP requires the full Google-hosted mailbox address as Username.');
+            if (empty($s['smtp_password'])) return new WP_Error('wpnc_gmail_password','Gmail SMTP requires a Google App Password if your account allows it. Enable 2-Step Verification and generate an App Password for the same mailbox.');
+        }
         if (!empty($s['smtp_username']) && ($secure === 'none' || empty($s['smtp_password']))) return new WP_Error('wpnc_smtp_auth','Authenticated SMTP requires encryption and a saved mailbox password.');
         return true;
     }
@@ -1758,6 +1763,7 @@ final class WP_Newslatter_Campaigns_Plugin {
         echo '<details class="wpnc-smtp-panel" ' . (!empty($s['smtp_enabled']) ? 'open' : '') . '><summary>Optional custom SMTP settings</summary><div class="wpnc-smtp-panel__body"><label class="wpnc-smtp-enable"><input type="checkbox" name="smtp_enabled" value="1" ' . checked($s['smtp_enabled'], 1, false) . '> Enable custom SMTP for WP Newsletter Campaigns mail only</label><p class="description">Off is the safe/default mode. If another SMTP plugin is installed, leave this off and WordPress will use that plugin normally.</p><table class="form-table">';
         echo '<tr><th>From name</th><td><input class="regular-text" name="from_name" value="' . esc_attr($s['from_name']) . '"></td></tr>';
         echo '<tr><th>From email</th><td><input type="email" class="regular-text" name="from_email" value="' . esc_attr($s['from_email']) . '"><p class="description">Used with custom SMTP or the opt-in WordPress mail sender override below. Use an address permitted by your mail provider.</p><label><input type="checkbox" name="wp_mail_sender_override" value="1" ' . checked($s['wp_mail_sender_override'], 1, false) . '> Request this From name and email for newsletter mail through WordPress too</label><p class="description">This only changes this plugin' . "’" . 's messages. A site-wide SMTP or queue plugin may still enforce its own sender identity.</p></td></tr>';
+        echo '<tr><th>Gmail SMTP example</th><td><p><strong>Personal Gmail:</strong> From email and Username: yourname@gmail.com; host: <code>smtp.gmail.com</code>; port: <code>587</code>; encryption: TLS / STARTTLS; sender alignment: enabled. Alternative: port 465 with SSL / SMTPS.</p><p>Enable <a href="https://myaccount.google.com/signinoptions/two-step-verification" target="_blank" rel="noopener noreferrer">Google 2-Step Verification</a>, then create a <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">Google App Password</a> for the same mailbox. Paste that password, not your normal Google password. For a custom-domain address, use Gmail only if the mailbox is hosted by Google Workspace and app passwords are permitted. Otherwise use the actual mailbox provider SMTP. This transport does not implement OAuth 2.0. Save settings before sending a single test email.</p></td></tr>';
         echo '<tr><th>SMTP host</th><td><input class="regular-text" name="smtp_host" value="' . esc_attr($s['smtp_host']) . '" placeholder="smtp.example.com"></td></tr>';
         echo '<tr><th>SMTP port</th><td><input type="number" name="smtp_port" min="1" max="65535" value="' . absint($s['smtp_port']) . '"></td></tr>';
         echo '<tr><th>Encryption</th><td><select name="smtp_secure"><option value="none" ' . selected($s['smtp_secure'], 'none', false) . '>None</option><option value="tls" ' . selected($s['smtp_secure'], 'tls', false) . '>TLS / STARTTLS</option><option value="ssl" ' . selected($s['smtp_secure'], 'ssl', false) . '>SSL / SMTPS</option></select><p class="description">465 = SSL / SMTPS; 587 = TLS / STARTTLS. Incorrect combinations are blocked before a connection is opened.</p></td></tr>';
@@ -1887,6 +1893,12 @@ final class WP_Newslatter_Campaigns_Plugin {
         $secure = sanitize_key(wp_unslash($_POST['smtp_secure'] ?? $s['smtp_secure']));
         $s['smtp_secure'] = in_array($secure, array('none','tls','ssl'), true) ? $secure : 'tls';
         $posted_smtp_password = (string)wp_unslash($_POST['smtp_password'] ?? '');
+        // Google displays app passwords in groups. Normalize only a recognizable
+        // 16-character Gmail app password; never change another provider's password.
+        if ($posted_smtp_password !== '' && strcasecmp(trim($s['smtp_host']), 'smtp.gmail.com') === 0) {
+            $compact = preg_replace('/\s+/', '', $posted_smtp_password);
+            if (is_string($compact) && preg_match('/^[a-zA-Z0-9]{16}$/D', $compact)) $posted_smtp_password = $compact;
+        }
         if ($posted_smtp_password !== '') $s['smtp_password'] = $posted_smtp_password;
         if (!empty($s['smtp_enabled'])) {
             $check = $this->smtp_configuration_error($s);
@@ -3623,8 +3635,8 @@ final class WP_Newslatter_Campaigns_Plugin {
                 $mailer->SMTPAutoTLS = false;
             }
             $mailer->SMTPKeepAlive = false;
-            $mailer->Timeout = 8;
-            $mailer->getSMTPInstance()->Timelimit = 8;
+            $mailer->Timeout = 30;
+            $mailer->getSMTPInstance()->Timelimit = 60;
             $mailer->CharSet = 'UTF-8';
             $mailer->Encoding = 'quoted-printable';
             $mailer->MessageID = $this->current_mail_message_id;
@@ -3775,8 +3787,33 @@ final class WP_Newslatter_Campaigns_Plugin {
             if ($mailer && property_exists($mailer, 'ErrorInfo') && trim((string)$mailer->ErrorInfo) !== '') {
                 $this->last_mail_error = trim((string)$mailer->ErrorInfo);
             }
-            if ($data_reply !== '') $this->last_mail_response = $data_reply;
-            elseif ($server_replies) $this->last_mail_response = (string)end($server_replies);
+            // Retain the original negative server reply if QUIT overwrites ErrorInfo.
+            $negative_reply = '';
+            $auth_reply = '';
+            foreach ($server_replies as $reply) {
+                if (preg_match('/^[45]\d{2}[ -]/', $reply)) $negative_reply = $reply;
+                if (preg_match('/^(?:530|534|535|538|454)[ -]/', $reply)) $auth_reply = $reply;
+            }
+            $auth_error = preg_match('/authenticat|credentials/i', $this->last_mail_error);
+            $failure_reply = $auth_error && $auth_reply !== '' ? $auth_reply : $negative_reply;
+            if ($failure_reply !== '') {
+                $secret = (string)$settings['smtp_password'];
+                if ($secret !== '') $failure_reply = str_replace($secret, '[redacted]', $failure_reply);
+                $failure_reply = substr(sanitize_text_field($failure_reply), 0, 800);
+                $this->last_mail_response = $failure_reply;
+                $this->last_mail_error .= ' | SMTP server reply: ' . $failure_reply;
+                if (strcasecmp(trim((string)$settings['smtp_host']), 'smtp.gmail.com') === 0) {
+                    if (preg_match('/^(?:534|535)[ -]/', $failure_reply)) {
+                        $this->last_mail_error .= ' | Gmail: check the full Google-hosted mailbox address and its Google App Password; check account or Workspace security policy.';
+                    } elseif (preg_match('/^454[ -]/', $failure_reply)) {
+                        $this->last_mail_error .= ' | Gmail: temporary authentication failure; review Google account security before retrying.';
+                    }
+                }
+            } elseif ($data_reply !== '') {
+                $this->last_mail_response = $data_reply;
+            } elseif ($auth_error) {
+                $this->last_mail_error .= ' | No authentication rejection code was captured. Check mailbox credentials, provider and server connectivity.';
+            }
             if (preg_match('/connect|timed? ?out|timeout|certificate|crypto|TLS|SSL/i', $this->last_mail_error)) $this->last_mail_error .= ' Check host, port/encryption, TLS certificate and outbound SMTP access from the web server.';
             $this->save_smtp_diagnostic(false,$this->last_mail_error,$this->last_mail_response,'failed');
             return false;
